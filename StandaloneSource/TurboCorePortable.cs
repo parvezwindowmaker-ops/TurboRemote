@@ -12,6 +12,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -1172,6 +1173,57 @@ namespace TurboCore
             {
                 return false;
             }
+        }
+
+        private const string UacPolicyKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+        private const string SecureDesktopValueName = "PromptOnSecureDesktop";
+
+        /// <summary>
+        /// True when Windows draws UAC (admin) prompts on the SECURE DESKTOP - the Windows default. The secure
+        /// desktop is a separate Winlogon-owned desktop that dims the screen. GDI screen capture
+        /// (<see cref="DeltaScreenEncoder"/> uses CopyFromScreen/BitBlt) only sees the desktop its thread is on,
+        /// and injected mouse/keyboard only reach that same interactive desktop - NEITHER can touch the secure
+        /// desktop. So when a UAC prompt appears there, a remote viewer just sees a frozen/dimmed screen with no
+        /// dialog and clicking does nothing. Turning this off makes UAC prompts appear on the normal interactive
+        /// desktop instead, which IS captured and (from an elevated Host) IS controllable by the viewer.
+        /// Any user can read this; writing it needs admin.
+        /// </summary>
+        public static bool IsUacPromptOnSecureDesktop()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(UacPolicyKeyPath, false))
+                {
+                    if (key == null) return true;
+                    object v = key.GetValue(SecureDesktopValueName);
+                    return v == null || Convert.ToInt32(v) != 0; // value absent => Windows default is ON
+                }
+            }
+            catch { return true; }
+        }
+
+        /// <summary>
+        /// Moves UAC prompts between the secure desktop (<paramref name="onSecureDesktop"/> true) and the normal,
+        /// remote-visible desktop (false). Writing this HKLM policy needs administrator rights, so only call it
+        /// from an elevated Host. On success returns true and sets <paramref name="previousValue"/> to what was
+        /// there before (1 = secure desktop, 0 = normal desktop, null = the value was absent) so the caller can
+        /// restore it on exit. On failure (not admin, no access) returns false and changes nothing.
+        /// </summary>
+        public static bool TrySetUacPromptOnSecureDesktop(bool onSecureDesktop, out int? previousValue)
+        {
+            previousValue = null;
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(UacPolicyKeyPath, true))
+                {
+                    if (key == null) return false;
+                    object prev = key.GetValue(SecureDesktopValueName);
+                    previousValue = prev == null ? (int?)null : Convert.ToInt32(prev);
+                    key.SetValue(SecureDesktopValueName, onSecureDesktop ? 1 : 0, RegistryValueKind.DWord);
+                    return true;
+                }
+            }
+            catch { return false; }
         }
 
         public static bool RestartAsAdmin(string arguments)

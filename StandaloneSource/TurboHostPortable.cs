@@ -755,6 +755,10 @@ namespace TurboHost
         private ListBox _lstLog;
         private Label _lblStatus;
         private Label _lblAdminBadge;
+        private CheckBox _chkShowUacToViewer;
+        private bool _suppressUacBoxEvent;
+        private bool _uacChangedByUs;
+        private int? _uacPreviousValue;
         private Label _lblStats;
 
         private TcpListener _listener;
@@ -795,7 +799,7 @@ namespace TurboHost
         public HostMainForm()
         {
             Text = "TurboRemote — Host Server  v" + TurboProtocol.AppVersion;
-            Size = new Size(775, 600);
+            Size = new Size(775, 636);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 20, 28);
             ForeColor = Color.FromArgb(230, 235, 245);
@@ -979,9 +983,22 @@ namespace TurboHost
             };
             _chkAutoStart.CheckedChanged += (s, e) => OnAutoStartBoxChanged();
 
-            Controls.AddRange(new Control[] { _btnStartStop, _lblStatus, _chkAutoStart });
+            // Windows shows UAC (admin) prompts on the secure desktop by default, which screen capture can't see
+            // and injected input can't reach - so the viewer never sees them. Ticking this (only works when the
+            // Host runs as admin) moves them to the normal desktop so the viewer can see and click them. The
+            // original setting is restored when the Host closes.
+            _chkShowUacToViewer = new CheckBox
+            {
+                Text = "Show Windows admin (UAC) prompts to the viewer",
+                Location = new Point(18, 348),
+                AutoSize = true,
+                ForeColor = Color.FromArgb(190, 205, 230)
+            };
+            _chkShowUacToViewer.CheckedChanged += (s, e) => OnShowUacBoxChanged();
 
-            GroupBox grpLog = CreateGroupBox("Activity", 16, 350, 727, 200);
+            Controls.AddRange(new Control[] { _btnStartStop, _lblStatus, _chkAutoStart, _chkShowUacToViewer });
+
+            GroupBox grpLog = CreateGroupBox("Activity", 16, 380, 727, 200);
             _lblStats = new Label
             {
                 Text = "Viewers: 0 | Out: 0.0 KB/s | Sent: 0.0 MB",
@@ -1514,6 +1531,64 @@ namespace TurboHost
             bool isAdmin = NativeInputInjector.IsRunningAsAdmin();
             _lblAdminBadge.Visible = isAdmin;
             _btnElevate.Visible = !isAdmin;
+
+            if (_chkShowUacToViewer != null)
+            {
+                _chkShowUacToViewer.Enabled = isAdmin;
+                _chkShowUacToViewer.Text = isAdmin
+                    ? "Show Windows admin (UAC) prompts to the viewer"
+                    : "Show Windows admin (UAC) prompts to the viewer  —  run as admin first";
+                _suppressUacBoxEvent = true;
+                _chkShowUacToViewer.Checked = isAdmin && !NativeInputInjector.IsUacPromptOnSecureDesktop();
+                _suppressUacBoxEvent = false;
+            }
+        }
+
+        private void OnShowUacBoxChanged()
+        {
+            if (_suppressUacBoxEvent) return;
+
+            if (!NativeInputInjector.IsRunningAsAdmin())
+            {
+                Log("[UAC] Run the Host as admin first, then tick this to show UAC prompts to the viewer.");
+                _suppressUacBoxEvent = true;
+                _chkShowUacToViewer.Checked = false;
+                _suppressUacBoxEvent = false;
+                return;
+            }
+
+            if (_chkShowUacToViewer.Checked)
+            {
+                int? prev;
+                if (NativeInputInjector.TrySetUacPromptOnSecureDesktop(false, out prev))
+                {
+                    if (!_uacChangedByUs) { _uacPreviousValue = prev; _uacChangedByUs = true; }
+                    Log("[UAC] UAC prompts now appear on the normal desktop; the viewer can see and click them.");
+                }
+                else
+                {
+                    Log("[UAC] Could not change the UAC setting (administrator rights needed).");
+                    _suppressUacBoxEvent = true;
+                    _chkShowUacToViewer.Checked = false;
+                    _suppressUacBoxEvent = false;
+                }
+            }
+            else
+            {
+                RestoreUacSecureDesktop();
+                Log("[UAC] UAC prompts moved back to the secure desktop.");
+            }
+        }
+
+        /// <summary>Puts the UAC secure-desktop setting back the way it was before this Host changed it.</summary>
+        private void RestoreUacSecureDesktop()
+        {
+            if (!_uacChangedByUs) return;
+            // Keep it off only if the user had explicitly turned it off (0) before; otherwise restore the default.
+            bool onSecure = !(_uacPreviousValue.HasValue && _uacPreviousValue.Value == 0);
+            int? ignored;
+            NativeInputInjector.TrySetUacPromptOnSecureDesktop(onSecure, out ignored);
+            _uacChangedByUs = false;
         }
 
         private async Task ToggleServerAsync()
@@ -1878,6 +1953,8 @@ namespace TurboHost
             try { if (_listener != null) _listener.Stop(); } catch { }
             // The ssh.exe tunnel used to outlive TurboRemote as an orphan process, keeping the public relay open.
             try { if (_tunnelProc != null && !_tunnelProc.HasExited) _tunnelProc.Kill(); } catch { }
+            // Don't leave the PC with the UAC secure desktop disabled after the Host is gone.
+            try { RestoreUacSecureDesktop(); } catch { }
             base.OnFormClosed(e);
         }
 
