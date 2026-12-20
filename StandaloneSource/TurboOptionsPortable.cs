@@ -147,11 +147,15 @@ namespace TurboHost
             _web.SelectedIndexChanged += (s, e) => ShowFields();
             ShowFields();
 
+            _fit = WindowFit.Apply(this, 660); // with every field shown and a long explanation
+            Arrange();
+
             _refresh = new Timer { Interval = 1000 };
             _refresh.Tick += (s, e) => ShowStates();
             _refresh.Start();
             ShowStates();
             FormClosed += (s, e) => _refresh.Dispose();
+            Shown += (s, e) => WindowFit.KeepOnScreen(this);
         }
 
         private void ShowFields()
@@ -175,33 +179,38 @@ namespace TurboHost
         }
 
         /// <summary>Places everything below each other: no gaps for hidden fields, and room for long explanations.</summary>
+        private float _fit = 1;
+        private int Px(int designed) { return (int)Math.Round(designed * _fit); }
+
         private void Arrange()
         {
             string provider = Providers[Math.Max(0, _provider.SelectedIndex)], web = WebModes[Math.Max(0, _web.SelectedIndex)];
             Label[] states = { _directState, _routerState, _domainState, _webState };
-            _directState.Top = 47;
-            _routerState.Top = 65;
-            _domainHelp.Top = provider != DomainUpdater.None ? 86 : 56;
-            _domainState.Top = _domainHelp.Top + 20;
-            _webHelp.Top = web == HostRouteSettings.WebToken || web == HostRouteSettings.WebProxy ? 86 : 56;
+            _directState.Top = Px(47);
+            _routerState.Top = Px(65);
+            _domainHelp.Top = Px(provider != DomainUpdater.None ? 86 : 56);
+            FitHeight(_domainHelp);
+            _domainState.Top = _domainHelp.Bottom + Px(3);
+            _webHelp.Top = web == HostRouteSettings.WebToken || web == HostRouteSettings.WebProxy ? Px(86) : Px(56);
             FitHeight(_webHelp);
-            _webState.Top = _webHelp.Bottom + 3;
+            _webState.Top = _webHelp.Bottom + Px(3);
 
-            int y = 36;
+            int y = Px(36);
             for (int i = 0; i < _groups.Length; i++)
             {
                 FitHeight(states[i]);
                 _groups[i].Top = y;
-                _groups[i].Height = states[i].Bottom + 10;
-                y = _groups[i].Bottom + 10;
+                _groups[i].Height = states[i].Bottom + Px(10);
+                y = _groups[i].Bottom + Px(10);
             }
-            foreach (Control b in _buttons) b.Top = y + 2;
-            ClientSize = new Size(ClientSize.Width, y + 44);
+            foreach (Control b in _buttons) b.Top = y + Px(2);
+            ClientSize = new Size(ClientSize.Width, y + Px(44));
+            WindowFit.KeepOnScreen(this);
         }
 
-        private static void FitHeight(Label l)
+        private void FitHeight(Label l)
         {
-            l.Height = Math.Max(17, TextRenderer.MeasureText(l.Text.Length == 0 ? "X" : l.Text, l.Font, new Size(l.Width, 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height + 1);
+            l.Height = Math.Max(Px(17), TextRenderer.MeasureText(l.Text.Length == 0 ? "X" : l.Text, l.Font, new Size(l.Width, 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height + 1);
         }
 
         private void ShowStates()

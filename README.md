@@ -203,5 +203,6 @@ Advanced: environment variables move what TurboRemote uses (the tests use them t
 - `TURBOREMOTE_DIRECTORY_URL` — the cloud directory instead of `https://ntfy.sh/`, e.g. your own ntfy server.
 - `TURBOREMOTE_STUN` — the servers that tell a PC its public address, as `host:port,host:port`; `off` for none.
 - `TURBOREMOTE_CLOUDFLARED` — the full path of `cloudflared.exe`.
+- `TURBOREMOTE_UI_SCALE` — the size of TurboRemote's windows, e.g. `1.25`, instead of Windows' display scaling.
 
 Tests: `powershell -ExecutionPolicy Bypass -File .\Tests\run-tests.ps1` (about 15 minutes; `-Only Udp*` for some). They use local stand-ins for every outside service.

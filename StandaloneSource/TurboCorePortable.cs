@@ -870,9 +870,8 @@ namespace TurboCore
         {
             try
             {
-                // TurboRemote runs DPI-unaware, so SetCursorPos takes LOGICAL (DPI-virtualized) coordinates even
-                // though frames are captured in physical pixels. Using the physical bounds here put every click
-                // 1.25x / 1.5x too far right and down on a scaled display (and pinned it to the screen edge).
+                // SetCursorPos works in the coordinates Windows shows this program, as Screen.Bounds does. For a second
+                // monitor with another scaling those are not its pixels, which is what pictures are captured in.
                 Rectangle bounds = Displays.LogicalBounds(monitorIndex);
 
                 if (float.IsNaN(normX) || normX < 0f) normX = 0f;

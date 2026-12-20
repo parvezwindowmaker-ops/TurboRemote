@@ -52,7 +52,10 @@ moment to answer (`ConnectionRace.WaitForBetter`), because a VPN often answers b
   1 to 2 s.
 - Peer-to-peer fails between two routers that both use a new port for every destination. The Host shows "harder".
 - Windows 11 ignores `timeBeginPeriod` for covered windows; `PreciseWait` uses high-resolution waitable timers.
-- A test program that references WPF assemblies (UI Automation) becomes DPI-aware; the app itself is not.
+- Windows marks a program that is not DPI-aware `HIGHDPIAWARE` in the registry (AppCompatFlags\Layers) once it has used
+  Desktop Duplication. From its next start the text grew with the display scaling and the pixel positions did not. A
+  manifest that says "unaware" does not prevent it. So the app is declared DPI-aware (`app.manifest`) and every window
+  enlarges itself at the end of its constructor (`WindowFit`); positions set later go through `Px()`.
 
 ## Checked
 

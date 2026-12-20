@@ -16,7 +16,7 @@ namespace TurboUnified
         public UnifiedLauncherForm()
         {
             Text = "TurboRemote  v" + TurboProtocol.AppVersion;
-            Size = new Size(560, 300);
+            ClientSize = new Size(544, 261);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(16, 18, 26);
             ForeColor = Color.FromArgb(230, 235, 245);
@@ -86,6 +86,7 @@ namespace TurboUnified
             // "Launch Both" (Host + viewer on this one PC) is gone: on one PC the keys the viewer sends land back
             // in the viewer itself, so the keyboard could never be used and the demo only confused people.
             Controls.AddRange(new Control[] { lblTitle, lblSub, btnHost, btnClient });
+            WindowFit.Apply(this);
         }
     }
 

@@ -47,8 +47,8 @@ namespace TurboCore
         public static int Existing(int index) { return Math.Max(0, Math.Min(Screen.AllScreens.Length - 1, index)); }
 
         /// <summary>
-        /// Monitor bounds in this process's (DPI-virtualized) coordinate space. TurboRemote is DPI-unaware,
-        /// so these are logical coordinates on a scaled display - the space SetCursorPos works in.
+        /// Monitor bounds in the coordinates Windows shows this program - the space SetCursorPos works in. They can
+        /// differ from the pixels on a monitor whose scaling is not that of the primary one.
         /// </summary>
         public static Rectangle LogicalBounds(int index)
         {

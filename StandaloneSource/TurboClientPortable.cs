@@ -331,19 +331,23 @@ namespace TurboClient
         public ClientMainForm()
         {
             Text = BaseTitle;
-            Size = new Size(1250, 800);
+            ClientSize = new Size(1234, 761);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(16, 18, 24);
             ForeColor = Color.FromArgb(230, 235, 245);
             Font = new Font("Segoe UI", 9f);
 
             InitializeUi();
+            _fit = WindowFit.Apply(this);
+            MinimumSize = new Size(Math.Min(Width, Px(820)), Math.Min(Height, Px(420)));
+            ArrangeTopBar();
 
             System.Windows.Forms.Timer statsTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             statsTimer.Tick += async (s, e) => await OnTelemetryTimerTickAsync();
             statsTimer.Start();
             Shown += async (s, e) => await RefreshOwnTailscaleAsync();
             System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+            Resize += (s, e) => { if (WindowState != FormWindowState.Minimized) ArrangeTopBar(); };
             Resize += (s, e) => { if (_lblNotice.Visible && WindowState != FormWindowState.Minimized) ShowNotice(_lblNotice.Text); };
         }
 
@@ -351,7 +355,7 @@ namespace TurboClient
 
         private void InitializeUi()
         {
-            Panel topBar = new Panel
+            _topBar = new Panel
             {
                 Dock = DockStyle.Top,
                 Height = 84,
@@ -388,7 +392,7 @@ namespace TurboClient
             _btnConnect = CreateToolbarButton("⚡ Connect", 592, 8, 150, 28, Color.FromArgb(30, 145, 90));
             _btnConnect.Click += async (s, e) => await ToggleConnectAsync();
 
-            Label lblMode = new Label { Text = "Quality:", Location = new Point(756, 13), AutoSize = true };
+            _lblQuality = new Label { Text = "Quality:", Location = new Point(756, 13), AutoSize = true };
             _cmbBandwidth = new ComboBox
             {
                 Location = new Point(812, 10),
@@ -403,7 +407,7 @@ namespace TurboClient
             _cmbBandwidth.DropDownClosed += (s, e) => FocusSelectedTabSoon();
 
             // Which way to connect. Auto tries them all; the others are for when one way works badly somewhere.
-            Label lblRoute = new Label { Text = "Route:", Location = new Point(982, 13), AutoSize = true };
+            _lblRoute = new Label { Text = "Route:", Location = new Point(982, 13), AutoSize = true };
             _cmbRoute = new ComboBox
             {
                 AccessibleName = "Route",
@@ -476,9 +480,9 @@ namespace TurboClient
                 ForeColor = Color.FromArgb(255, 185, 90)
             };
 
-            topBar.Controls.AddRange(new Control[]
+            _topBar.Controls.AddRange(new Control[]
             {
-                lblHost, _txtHostIp, lblPin, _txtPin, _btnConnect, lblMode, _cmbBandwidth, lblRoute, _cmbRoute,
+                lblHost, _txtHostIp, lblPin, _txtPin, _btnConnect, _lblQuality, _cmbBandwidth, _lblRoute, _cmbRoute,
                 btnRefreshFrame, btnPushClip, btnPullClip, _btnLockInput, btnElevateHost, _cmbMonitor, _lblTelemetry
             });
 
@@ -549,7 +553,7 @@ namespace TurboClient
             // Docked in reverse order: toolbar on top, the notice below it, the tabs filling the rest.
             Controls.Add(_tabControl);
             Controls.Add(_lblNotice);
-            Controls.Add(topBar);
+            Controls.Add(_topBar);
         }
 
         private void BuildTerminalTab(TabPage tab)
@@ -558,23 +562,24 @@ namespace TurboClient
             {
                 Dock = DockStyle.Bottom,
                 Height = 42,
+                Padding = new Padding(10, 7, 10, 7),
                 BackColor = Color.FromArgb(24, 28, 40)
             };
 
             Label lblPrompt = new Label
             {
                 Text = "PS Remote>",
-                Location = new Point(10, 11),
-                AutoSize = true,
+                Dock = DockStyle.Left,
+                Width = 96,
+                TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = Color.FromArgb(95, 225, 150),
                 Font = new Font("Consolas", 10f, FontStyle.Bold)
             };
 
             _txtTerminalInput = new TextBox
             {
-                Location = new Point(105, 8),
-                Width = 940,
-                Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top,
+                AccessibleName = "PowerShell command",
+                Dock = DockStyle.Fill,
                 BackColor = Color.FromArgb(14, 16, 22),
                 ForeColor = Color.White,
                 Font = new Font("Consolas", 10.5f),
@@ -590,10 +595,12 @@ namespace TurboClient
             };
 
             Button btnRunCmd = CreateToolbarButton("▶ Execute", 1055, 7, 130, 28, Color.FromArgb(35, 145, 90));
-            btnRunCmd.Anchor = AnchorStyles.Right | AnchorStyles.Top;
+            btnRunCmd.Dock = DockStyle.Right;
             btnRunCmd.Click += async (s, e) => await SendTerminalCommandAsync();
 
-            bottomInputPanel.Controls.AddRange(new Control[] { lblPrompt, _txtTerminalInput, btnRunCmd });
+            // The box fills what the two others leave, so it comes first (docking runs from the last to the first).
+            Panel gap = new Panel { Dock = DockStyle.Right, Width = 10 };
+            bottomInputPanel.Controls.AddRange(new Control[] { _txtTerminalInput, gap, lblPrompt, btnRunCmd });
 
             _rtbTerminalOutput = new RichTextBox
             {
@@ -613,19 +620,21 @@ namespace TurboClient
 
         private void BuildFileTransferTab(TabPage tab)
         {
-            Panel topFileBar = new Panel
+            // Its buttons wrap to a second line in a narrow window.
+            FlowLayoutPanel topFileBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 46,
+                AutoSize = true,
+                Padding = new Padding(8, 5, 8, 5),
                 BackColor = Color.FromArgb(24, 28, 40)
             };
 
-            Label lblPath = new Label { Text = "Remote Folder:", Location = new Point(12, 14), AutoSize = true };
+            Label lblPath = new Label { Text = "Remote Folder:", Margin = new Padding(4, 9, 4, 4), AutoSize = true };
             _txtRemotePath = new TextBox
             {
                 Text = "DEFAULT",
-                Location = new Point(115, 11),
-                Width = 540,
+                Margin = new Padding(4, 6, 4, 4),
+                Width = 500,
                 BackColor = Color.FromArgb(14, 16, 22),
                 ForeColor = Color.White,
                 Font = new Font("Consolas", 9.5f),
@@ -809,9 +818,31 @@ namespace TurboClient
             }
             _cmbMonitor.Visible = connected && screenCount > 1;
 
-            int right = _cmbMonitor.Visible ? _cmbMonitor.Right
-                      : _sessionTools.Length > 0 ? _sessionTools[_sessionTools.Length - 1].Right : 0;
-            _lblTelemetry.Location = connected ? new Point(right + 14, 52) : new Point(14, 52);
+            _sessionToolsRight = !connected ? 0 : screenCount > 1 ? _cmbMonitor.Right : _sessionTools[_sessionTools.Length - 1].Right;
+            ArrangeTopBar();
+        }
+
+        private Panel _topBar;
+        private Label _lblQuality, _lblRoute;
+        private int _sessionToolsRight; // 0 while they are hidden
+        private float _fit = 1;         // this window's enlargement, see WindowFit
+        private int Px(int designed) { return (int)Math.Round(designed * _fit); }
+
+        /// <summary>
+        /// Quality, route and (while connected) the status line go to a third row when the window is too narrow for
+        /// them; they used to disappear behind its right edge.
+        /// </summary>
+        private void ArrangeTopBar()
+        {
+            bool narrow = ClientSize.Width < Px(1164);
+            int x = narrow ? Px(12) : Px(756), y = narrow ? Px(84) : Px(10);
+            _lblQuality.Location = new Point(x, y + Px(3));
+            _cmbBandwidth.Location = new Point(x + Px(56), y);
+            _lblRoute.Location = new Point(x + Px(226), y + Px(3));
+            _cmbRoute.Location = new Point(x + Px(272), y);
+            _lblTelemetry.Location = _sessionToolsRight == 0 ? new Point(Px(14), Px(52))
+                : narrow ? new Point(x + Px(410), y + Px(4)) : new Point(_sessionToolsRight + Px(14), Px(52));
+            _topBar.Height = Px(narrow ? 120 : 84);
         }
 
         /// <summary>For the status line: how this session travels, in two or three words.</summary>
@@ -1585,7 +1616,7 @@ namespace TurboClient
             if (text.Length > 0)
             {
                 int width = Math.Max(200, ClientSize.Width - _lblNotice.Padding.Horizontal);
-                _lblNotice.Height = TextRenderer.MeasureText(text, _lblNotice.Font, new Size(width, 0), TextFormatFlags.WordBreak).Height + 14;
+                _lblNotice.Height = TextRenderer.MeasureText(text, _lblNotice.Font, new Size(width, 0), TextFormatFlags.WordBreak).Height + Px(14);
             }
             _lblNotice.Visible = text.Length > 0;
         }

@@ -908,7 +908,7 @@ namespace TurboHost
         public HostMainForm()
         {
             Text = "TurboRemote — Host Server  v" + TurboProtocol.AppVersion;
-            Size = new Size(775, 662);
+            ClientSize = new Size(759, 623);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 20, 28);
             ForeColor = Color.FromArgb(230, 235, 245);
@@ -923,6 +923,7 @@ namespace TurboHost
 
             NativeInputInjector.PreventSystemSleep();
             InitializeUi();
+            _fit = WindowFit.Apply(this);
             UpdateAdminBadge();
             Shown += async (s, e) => await RefreshAutoStartBoxAsync();
 
@@ -1191,7 +1192,8 @@ namespace TurboHost
             Controls.Add(grpLog);
         }
 
-        private const int LogTextWidth = 668; // leaves room for the scroll bar
+        private float _fit = 1; // this window's enlargement, see WindowFit
+        private int LogTextWidth { get { return (int)(668 * _fit); } } // leaves room for the scroll bar
         private const TextFormatFlags LogTextFormat = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
 
         private static Label CreateStateLabel(int y)
