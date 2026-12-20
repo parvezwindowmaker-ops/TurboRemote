@@ -19,7 +19,7 @@ class RouteRaceTests
     static readonly ConcurrentDictionary<string, long> _started = new ConcurrentDictionary<string, long>();
     static readonly ConcurrentBag<CancellationToken> _tokens = new ConcurrentBag<CancellationToken>();
 
-    static async Task<TcpClient> Dial(EndpointCandidate c, CancellationToken token)
+    static async Task<TurboLink> Dial(EndpointCandidate c, CancellationToken token)
     {
         _started[c.Host] = _clock.ElapsedMilliseconds;
         _tokens.Add(token);
@@ -28,10 +28,12 @@ class RouteRaceTests
         // "ok-50.run.pinggy.link" is a tunnel host that connects after 50 ms.
         await Task.Delay(int.Parse(new string(parts[1].TakeWhile(char.IsDigit).ToArray())), token);
         if (parts[0] == "fail") throw new Exception("dial failed: " + c.Host);
-        return new TcpClient();
+        return TurboLink.FromTcp(new TcpClient());
     }
 
     static EndpointCandidate C(string host) { return new EndpointCandidate { Host = host, Port = 1, RouteLabel = host }; }
+
+    static EndpointCandidate Kind(string host, RouteKind kind) { return new EndpointCandidate { Host = host, Port = 1, RouteLabel = host, Kind = kind }; }
 
     static ConnectionRace NewRace()
     {
@@ -80,7 +82,7 @@ class RouteRaceTests
                 TcpClient tcp = new TcpClient();
                 await tcp.ConnectAsync(IPAddress.Loopback, port);
                 outer.Cancel(); // Stop, just as this route answers
-                return tcp;
+                return TurboLink.FromTcp(tcp);
             });
             race.AddDirect(C("x-0"));
             try { race.RunAsync(outer.Token).Wait(); } catch { }
@@ -163,6 +165,44 @@ class RouteRaceTests
         int leftOpen = WinnersLeftOpenAfterCancel(10);
         TestKit.Check("a connection that wins just as the race is cancelled is closed", leftOpen == 0, leftOpen + " of 10 left open");
 
+        // Better kinds of route get a moment to answer: a VPN often connects before the LAN has been found.
+        ConnectionRace better = NewRace();
+        better.WaitForBetter = true;
+        better.AddDirect(Kind("ok-30", RouteKind.Tailscale));
+        Task lan = Task.Delay(150).ContinueWith(t => better.AddDirect(Kind("ok-40", RouteKind.Lan)));
+        won = Run(better, CancellationToken.None, out ms, out err);
+        TestKit.Check("the LAN found 150 ms later wins over a VPN that answered first", won == "ok-40" && ms < 500, "winner " + won + " at " + ms + " ms");
+
+        ConnectionRace onlyVpn = NewRace();
+        onlyVpn.WaitForBetter = true;
+        onlyVpn.AddDirect(Kind("ok-30", RouteKind.Tailscale));
+        onlyVpn.AddDirect(Kind("never-1", RouteKind.Lan));
+        won = Run(onlyVpn, CancellationToken.None, out ms, out err);
+        TestKit.Check("without a better answer the VPN is taken after under half a second", won == "ok-30" && ms < 700, "winner " + won + " at " + ms + " ms");
+
+        ConnectionRace relay = NewRace();
+        relay.WaitForBetter = true;
+        relay.AddDirect(Kind("ok-3300", RouteKind.Peer));
+        relay.AddTunnel(Kind("ok-100", RouteKind.Relay));
+        relay.NoMoreCandidates();
+        won = Run(relay, CancellationToken.None, out ms, out err);
+        TestKit.Check("a tunnel waits a little longer for a direct path that is just opening", won == "ok-3300", "winner " + won + " at " + ms + " ms");
+
+        ConnectionRace relayOnly = NewRace();
+        relayOnly.WaitForBetter = true;
+        relayOnly.AddDirect(Kind("fail-200", RouteKind.Peer));
+        relayOnly.AddTunnel(Kind("ok-100", RouteKind.Relay));
+        relayOnly.NoMoreCandidates();
+        won = Run(relayOnly, CancellationToken.None, out ms, out err);
+        TestKit.Check("...and is used at once when no direct path is left", won == "ok-100" && ms < 2900, "winner " + won + " at " + ms + " ms");
+
+        ConnectionRace chosen = NewRace();
+        chosen.Accepts = c => SmartRouteEngine.IsAllowed(c.Kind, RoutePreference.Direct);
+        chosen.AddDirect(Kind("ok-20", RouteKind.Tailscale));
+        chosen.AddDirect(Kind("ok-200", RouteKind.Direct));
+        won = Run(chosen, CancellationToken.None, out ms, out err);
+        TestKit.Check("'Direct only' leaves Tailscale out", won == "ok-200", "winner " + won);
+
         // What the user typed: a tunnel address alone was chosen on purpose and is dialled at once. In a list (a
         // pasted ticket, or a reconnect's "typed,machineName") it waits its turn like any other tunnel route.
         ConnectionRace typedAlone = NewRace();
@@ -185,6 +225,28 @@ class RouteRaceTests
 
         string label = SmartRouteEngine.ParseCandidates("100.77.50.110", 9876)[0].RouteLabel;
         TestKit.Check("Tailscale addresses are labelled as the permanent route", label == "Tailscale (permanent)", label);
+
+        Func<string, string> parse = text =>
+        {
+            List<string> all = new List<string>();
+            foreach (EndpointCandidate c in SmartRouteEngine.ParseCandidates(text, 9876)) all.Add(c.Host + "|" + c.Port + "|" + c.Kind);
+            return string.Join(" ", all);
+        };
+        string[,] typed =
+        {
+            { "192.168.1.5", "192.168.1.5|9876|Lan" }, { "192.168.1.5:5000", "192.168.1.5|5000|Lan" }, { "172.15.0.1", "172.15.0.1|9876|Direct" },
+            { "172.16.0.1", "172.16.0.1|9876|Lan" }, { "100.77.1.2", "100.77.1.2|9876|Tailscale" }, { "8.8.4.4:1", "8.8.4.4|1|Direct" },
+            { "[2001:db8::5]:700", "2001:db8::5|700|Direct" }, { "2001:db8::5", "2001:db8::5|9876|Direct" }, { "[fe80::1]", "fe80::1|9876|Lan" },
+            { "pc.example.com", "pc.example.com|9876|Direct" }, { "pc.example.com:44", "pc.example.com|44|Direct" }, { "https://pc.example.com/", "wss://pc.example.com|443|Relay" },
+            { "wss://pc.example.com:8443/x", "wss://pc.example.com:8443/x|443|Relay" }, { "a-b-c.trycloudflare.com", "wss://a-b-c.trycloudflare.com|443|Relay" },
+            { "office.tail1.ts.net", "office.tail1.ts.net|9876|Tailscale" }, { "WM-DEV-07", "WM-DEV-07|9876|Lan" }, { "p2p://1.2.3.4:5", "" }, { "AUTO", "" },
+            { "pc.example.com:99999", "pc.example.com:99999|9876|Direct" }, { "tcp://x.run.pinggy-free.link:4321", "x.run.pinggy-free.link|4321|Relay" }, { "fd7a:115c:a1e0::9", "fd7a:115c:a1e0::9|9876|Tailscale" }
+        };
+        for (int i = 0; i < typed.GetLength(0); i++)
+            TestKit.Check("typed '" + typed[i, 0] + "' is understood", parse(typed[i, 0]) == typed[i, 1], parse(typed[i, 0]));
+        TestKit.Check("a domain is looked up in the directory, tunnel and Tailscale names are not",
+            SmartRouteEngine.DirectoryName("https://PC.example.com/") == "pc.example.com" && SmartRouteEngine.DirectoryName("WM-DEV-07") == "WM-DEV-07" &&
+            SmartRouteEngine.DirectoryName("a.tail1.ts.net") == null && SmartRouteEngine.DirectoryName("x.trycloudflare.com") == null && SmartRouteEngine.DirectoryName("192.168.1.5") == null, null);
 
         // The real connect path, wired onto the race.
         int port = TestKit.FreePort();

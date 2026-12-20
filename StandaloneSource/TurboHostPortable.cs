@@ -17,8 +17,8 @@ namespace TurboHost
 {
     public class ClientSessionHandler
     {
-        private readonly TcpClient _client;
-        private readonly NetworkStream _stream;
+        private readonly TurboLink _client;
+        private readonly Stream _stream;
         private readonly SemaphoreSlim _writeLock;
         private readonly SecurityContext _sec;
         private readonly Action<string> _log;
@@ -26,7 +26,12 @@ namespace TurboHost
         private readonly Func<string> _getElevatedRestartArgs;
 
         private readonly StreamConfig _config = new StreamConfig();
-        private readonly DeltaScreenEncoder _encoder = new DeltaScreenEncoder();
+        private readonly FrameEncoder _encoder = new FrameEncoder();
+        private readonly FramePacer _pacer = new FramePacer();
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        // Set when the viewer says it acknowledges pictures (builds from v2026.12.20 on), with its first settings.
+        private volatile bool _viewerAcknowledges;
+        private readonly ManualResetEventSlim _settingsArrived = new ManualResetEventSlim(false);
         private readonly AutoResetEvent _urgentTrigger = new AutoResetEvent(false);
         private readonly SemaphoreSlim _downloadLock = new SemaphoreSlim(1, 1);
 
@@ -43,13 +48,13 @@ namespace TurboHost
         private readonly HashSet<MouseActionType> _heldButtons = new HashSet<MouseActionType>();
         private float _lastMouseX = 0.5f, _lastMouseY = 0.5f;
 
-        // Auto-Adaptive quality: 0 = 2G, 1 = 3G/WAN, 2 = 4G/fast WAN, 3 = LAN. Only the screen loop touches these.
+        // Auto quality towards older viewers: 0 = 2G, 1 = 3G/WAN, 2 = 4G/fast WAN, 3 = LAN. Screen loop only.
         private int _adaptiveLevel = 3;
         private long _adaptiveHoldStartMs;
 
         public ClientSessionHandler(
-            TcpClient client,
-            NetworkStream stream,
+            TurboLink client,
+            Stream stream,
             SemaphoreSlim writeLock,
             SecurityContext sec,
             Action<string> log,
@@ -106,7 +111,8 @@ namespace TurboHost
             {
                 _sessionCts = sessionCts;
                 CancellationToken ct = sessionCts.Token;
-                Task screenTask = Task.Run(() => ScreenStreamingLoopAsync(ct), ct);
+                // Its own thread: it mostly waits for the graphics card or the viewer.
+                Task screenTask = Task.Factory.StartNew(() => ScreenStreamingLoop(ct), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                 Task receiveTask = Task.Run(() => CommandReceiveLoopAsync(ct), ct);
                 Task watchdogTask = Task.Run(() => SilenceWatchdogAsync(ct), ct);
 
@@ -124,82 +130,158 @@ namespace TurboHost
                 NativeInputInjector.SendSpecialCombo("LOCK_INPUT_OFF");
                 if (_incomingFileStream != null) _incomingFileStream.Dispose();
                 _urgentTrigger.Dispose();
+                _settingsArrived.Dispose();
                 _encoder.Dispose();
             }
         }
 
-        private async Task ScreenStreamingLoopAsync(CancellationToken ct)
+        private double NowMs { get { return _clock.Elapsed.TotalMilliseconds; } }
+
+        private void ScreenStreamingLoop(CancellationToken ct)
         {
-            Stopwatch sw = Stopwatch.StartNew();
-            Stopwatch rateWatch = Stopwatch.StartNew();
-            long windowBytes = 0;
-            bool captureFailing = false;
-
-            while (!ct.IsCancellationRequested && _client.Connected)
+            using (PreciseWait precise = new PreciseWait())
             {
-                long frameStart = sw.ElapsedMilliseconds;
-                bool autoAdaptive = _config.Profile == BandwidthProfile.AutoAdaptive;
-                if (autoAdaptive)
-                {
-                    ApplyAdaptiveLevel();
-                }
+                Stopwatch rateWatch = Stopwatch.StartNew();
+                long windowBytes = 0;
+                bool captureFailing = false;
+                int quiet = 0;
+                double lastSent = -1000, lastPing = -10000, movingSince = NowMs, lastChange = 0;
 
-                int dirtyTiles, nw, nh;
-                byte[] payload;
-                try
-                {
-                    payload = _encoder.CaptureAndEncodeDelta(_config, out dirtyTiles, out nw, out nh);
-                    if (captureFailing)
-                    {
-                        captureFailing = false;
-                        _log("[Stream] Screen capture resumed.");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    // Capture throws while the host shows the lock screen or a UAC prompt (secure desktop).
-                    // This used to end the whole session; keep input, shell and files alive and retry instead.
-                    if (!captureFailing)
-                    {
-                        captureFailing = true;
-                        _log("[Stream] Screen capture unavailable (" + ex.Message + "). Retrying...");
-                    }
-                    _encoder.ForceFullKeyFrame();
-                    _urgentTrigger.WaitOne(250);
-                    continue;
-                }
+                // The viewer sends its settings right after signing in. Starting without them could push a large
+                // picture into a link for which "2G" was chosen.
+                try { _settingsArrived.Wait(800, ct); } catch (OperationCanceledException) { return; }
 
-                try
+                while (!ct.IsCancellationRequested && _client.Connected)
                 {
-                    if (dirtyTiles > 0 && payload.Length > 0)
-                    {
-                        long sendStart = sw.ElapsedMilliseconds;
-                        await TurboProtocol.SendPacketAsync(_stream, _writeLock, PacketType.ScreenFrame, payload, ct, _sec);
-                        long sendMs = sw.ElapsedMilliseconds - sendStart;
-                        if (autoAdaptive) UpdateAdaptiveLevel(sendMs, sw.ElapsedMilliseconds);
-
-                        windowBytes += payload.Length + 65;
-                    }
-
                     if (rateWatch.ElapsedMilliseconds >= 1000)
                     {
-                        double kbps = (windowBytes / 1024.0) / (rateWatch.ElapsedMilliseconds / 1000.0);
-                        _reportBytes((int)windowBytes, kbps);
+                        _reportBytes((int)windowBytes, (windowBytes / 1024.0) / (rateWatch.ElapsedMilliseconds / 1000.0));
                         windowBytes = 0;
                         rateWatch.Restart();
                     }
-                }
-                catch
-                {
-                    break; // connection lost or session cancelled
-                }
 
-                int targetIntervalMs = Math.Max(14, 1000 / Math.Max(10, _config.TargetFps));
-                int elapsed = (int)(sw.ElapsedMilliseconds - frameStart);
-                int delay = Math.Max(2, targetIntervalMs - elapsed);
-                // Wait for next frame timer OR wake up IMMEDIATELY when user clicks/types!
-                _urgentTrigger.WaitOne(delay);
+                    bool paced = _viewerAcknowledges;
+                    if (paced && NowMs - lastPing > 2000)
+                    {
+                        lastPing = NowMs;
+                        TcpTurboLink tcp = _client as TcpTurboLink;
+                        if (tcp != null && _pacer.Active) tcp.FitSendBuffer(_pacer.BytesPerMs * (_pacer.RoundTripMs + 60));
+                        Task ping = SendQuietlyAsync(PacketType.Ping, BitConverter.GetBytes(Stopwatch.GetTimestamp()), ct);
+                    }
+                    bool auto = _config.Profile == BandwidthProfile.AutoAdaptive;
+                    if (paced && !_pacer.MaySend(NowMs))
+                    {
+                        _urgentTrigger.WaitOne(20); // set by every acknowledgement
+                        continue;
+                    }
+                    double early = lastSent + 1000.0 / Math.Max(10, _config.TargetFps) - NowMs;
+                    if (early > 0.5) precise.Wait(early);
+
+                    // Changes following each other without a rest: video, scrolling, a window being dragged.
+                    bool moving = NowMs - movingSince > 300;
+                    if (auto) { if (paced) ApplyMeasuredLevel(); else ApplyAdaptiveLevel(); }
+
+                    byte[] payload;
+                    try
+                    {
+                        // Waits inside the graphics driver until something changes: no work and no delay. Shorter while
+                        // a picture sent in lower quality waits to be sharpened.
+                        int wait = quiet == 0 ? 8 : auto && paced && _encoder.WantsToRefine ? 30 : 50;
+                        long? budget = auto && paced ? (long?)_pacer.PictureBudget(moving) : null;
+                        payload = _encoder.Next(_config, wait, budget);
+                        if (_encoder.TilesChanged > 0) lastChange = NowMs;
+                        else if (NowMs - lastChange > 250) { movingSince = NowMs; _heavyPictures = 0; }
+                        if (captureFailing)
+                        {
+                            captureFailing = false;
+                            _log("[Stream] Screen capture resumed.");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // Capture throws while the host shows the lock screen or a UAC prompt (secure desktop).
+                        // This used to end the whole session; keep input, shell and files alive and retry instead.
+                        if (!captureFailing)
+                        {
+                            captureFailing = true;
+                            _log("[Stream] Screen capture unavailable (" + ex.Message + "). Retrying...");
+                        }
+                        _encoder.ForceFullKeyFrame();
+                        _urgentTrigger.WaitOne(250);
+                        continue;
+                    }
+
+                    if (payload == null)
+                    {
+                        quiet++;
+                        // Without the graphics card there is nothing to wait on: look often while things happen (an
+                        // input wakes this up at once), rarely on a resting screen.
+                        if (!_encoder.UsesGraphicsCard) _urgentTrigger.WaitOne(quiet < 30 ? 12 : 60);
+                        continue;
+                    }
+                    quiet = 0;
+
+                    try
+                    {
+                        lastSent = NowMs;
+                        if (paced)
+                        {
+                            _pacer.OnSent(payload.Length, lastSent);
+                            if (moving && _encoder.LastQuality <= FrameEncoder.LowestQuality && payload.Length / _pacer.BytesPerMs > 75) _heavyPictures++;
+                            else if (_heavyPictures < 5) _heavyPictures = 0;
+                        }
+                        else _unacknowledged++;
+                        TurboProtocol.SendPacketAsync(_stream, _writeLock, PacketType.ScreenFrame, payload, ct, _sec).GetAwaiter().GetResult();
+                        if (auto && !paced) UpdateAdaptiveLevel((long)(NowMs - lastSent), (long)NowMs);
+                        windowBytes += payload.Length + 65;
+                    }
+                    catch
+                    {
+                        break; // connection lost or session cancelled
+                    }
+                }
             }
+        }
+
+        private async Task SendQuietlyAsync(PacketType type, byte[] payload, CancellationToken ct)
+        {
+            try { await TurboProtocol.SendPacketAsync(_stream, _writeLock, type, payload, ct, _sec).ConfigureAwait(false); }
+            catch { } // the session is ending; its own loops notice
+        }
+
+        // Pictures sent before the viewer said that it acknowledges them; its count includes these.
+        private uint _unacknowledged;
+        private int _sizeLevel = 2;
+        private int _heavyPictures; // in a row, while the screen moves; from 5 on it is sent smaller until it rests
+        private double _betterSinceMs = -1;
+
+        /// <summary>
+        /// Auto quality from the measured speed. The picture stays at full size, and the encoder picks the JPEG quality
+        /// per picture, as long as a whole screen crosses within a second; below that it is sent smaller. A new size
+        /// means sending everything again, so it only grows after the link has been clearly faster for 5 s. A screen in
+        /// motion whose pictures take too long even at the lowest quality is also sent smaller, until it rests.
+        /// </summary>
+        private void ApplyMeasuredLevel()
+        {
+            double whole = (double)Math.Max(1, _encoder.NativeWidth) * Math.Max(1, _encoder.NativeHeight) * 0.045; // a typical desktop at the lowest quality
+            double rate = _pacer.BytesPerMs;
+            double[] area = { 0.10, 0.36, 1.0 };
+            if (_encoder.NativeWidth > 0)
+            {
+                if (_sizeLevel > 0 && whole * area[_sizeLevel] / rate > 1000) { _sizeLevel--; _betterSinceMs = -1; }
+                else if (_sizeLevel < 2 && whole * area[_sizeLevel + 1] / rate < 500)
+                {
+                    if (_betterSinceMs < 0) _betterSinceMs = NowMs;
+                    else if (NowMs - _betterSinceMs > 5000) { _sizeLevel++; _betterSinceMs = -1; }
+                }
+                else _betterSinceMs = -1;
+            }
+            int level = _sizeLevel == 2 && _heavyPictures >= 5 ? 1 : _sizeLevel;
+            _config.Scale = level == 2 ? 1f : level == 1 ? 0.6f : 0.42f;
+            _config.Grayscale = _forceGrayscale || level == 0;
+            _config.LowBitPosterize = level == 0;
+            _config.TargetFps = 60;
+            _config.JpegQuality = 75;
         }
 
         /// <summary>
@@ -298,6 +380,16 @@ namespace TurboHost
                         break;
                     case PacketType.ForceFullFrame:
                         _encoder.ForceFullKeyFrame();
+                        break;
+                    case PacketType.Pong:
+                        if (data.Length >= 8) _pacer.OnRoundTrip((Stopwatch.GetTimestamp() - BitConverter.ToInt64(data, 0)) * 1000.0 / Stopwatch.Frequency, NowMs);
+                        break;
+                    case PacketType.FrameAck:
+                        if (data.Length >= 4)
+                        {
+                            _pacer.OnAck(BitConverter.ToUInt32(data, 0) - _unacknowledged, NowMs);
+                            WakeScreenEncoder();
+                        }
                         break;
                     case PacketType.ShellExec:
                         Task.Run(() => ExecuteRemoteCommandAsync(Encoding.UTF8.GetString(data), ct));
@@ -435,7 +527,9 @@ namespace TurboHost
             }
 
             if (forceGray) _config.Grayscale = true;
-            _encoder.ForceFullKeyFrame();
+            // (The encoder notices another size, colours or monitor by itself and then sends everything.)
+            if (data[3] == 1) _viewerAcknowledges = true;
+            _settingsArrived.Set();
             _log(string.Format("[Stream] Profile={0}, Scale={1:P0}, JPEG Q={2}, Gray={3}", profile, _config.Scale, _config.JpegQuality, _config.Grayscale));
         }
 
@@ -793,13 +887,28 @@ namespace TurboHost
         private bool _tunnelStarting;
         // Tunnel problems already shown since the tunnel last worked: retries every 5 s or 30 s repeat them otherwise.
         private readonly HashSet<string> _tunnelProblemsLogged = new HashSet<string>();
+        // The ways in over the Internet that need no Tailscale (see ApplyInternetRoutes). Changed on the UI thread only.
+        private volatile PeerHost _peerHost;
+        private volatile PortMapper _portMapper;
+        private volatile DomainUpdater _domainUpdater;
+        private volatile CloudflareTunnel _webTunnel;
+        private WebSocketServer _webDoor;
+        private string _peerHostFor, _portMapperFor, _domainUpdaterFor, _webTunnelFor, _webDoorFor;
+        private HostRouteSettings _routes = HostRouteSettings.Load();
+        private Label _lblDirect, _lblDirectDetail, _lblTailscaleDetail;
+        private System.Windows.Forms.Timer _publishTimer;
+        private System.Windows.Forms.Timer _networkTimer;
+        private readonly Queue<DateTime> _publishTimes = new Queue<DateTime>();
+        // Connections that have not signed in yet, per address and per pool (see TakeSignInPlace).
+        private readonly Dictionary<string, int> _signingIn = new Dictionary<string, int>();
+        private const int MaxSigningIn = 48, MaxSigningInPerAddress = 8;
         // A viewer has this long to answer the sign-in challenge.
         private const int SignInTimeoutMs = 20000;
 
         public HostMainForm()
         {
             Text = "TurboRemote — Host Server  v" + TurboProtocol.AppVersion;
-            Size = new Size(775, 636);
+            Size = new Size(775, 662);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 20, 28);
             ForeColor = Color.FromArgb(230, 235, 245);
@@ -821,6 +930,43 @@ namespace TurboHost
             _tailscaleTimer.Tick += async (s, e) => await RefreshTailscaleAsync();
             _tailscaleTimer.Start();
             Shown += async (s, e) => await RefreshTailscaleAsync();
+
+            // Several addresses usually change within a moment (start-up, another Wi-Fi): one note for all of them.
+            _publishTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+            _publishTimer.Tick += async (s, e) =>
+            {
+                _publishTimer.Stop();
+                if (_isRunning) await PublishTicketToCloudDirectoryAsync();
+            };
+            _networkTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+            _networkTimer.Tick += (s, e) =>
+            {
+                _networkTimer.Stop();
+                OnNetworkSettled();
+            };
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+        }
+
+        private void OnNetworkAddressChanged(object sender, EventArgs e)
+        {
+            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(() => { _networkTimer.Stop(); _networkTimer.Start(); })); }
+            catch (InvalidOperationException) { }
+        }
+
+        /// <summary>UI thread. This PC joined another network: viewers should learn its new addresses now, not in 4 minutes.</summary>
+        private void OnNetworkSettled()
+        {
+            if (IsDisposed) return;
+            _lblLan.Text = DescribeLanAddress();
+            if (!_isRunning) return;
+            PeerHost peer = _peerHost;
+            if (peer != null) peer.AskAgain();
+            PortMapper port = _portMapper;
+            if (port != null) port.AskAgain();
+            StunServers.ForgetAddress();
+            DomainUpdater domain = _domainUpdater;
+            if (domain != null) domain.CheckNow();
+            SchedulePublish();
         }
 
         private void InitializeUi()
@@ -866,7 +1012,7 @@ namespace TurboHost
             headerPanel.Controls.AddRange(new Control[] { lblTitle, _lblAdminBadge, _btnElevate });
             Controls.Add(headerPanel);
 
-            GroupBox grpConnect = CreateGroupBox("Connect to this PC", 16, 70, 727, 196);
+            GroupBox grpConnect = CreateGroupBox("Connect to this PC", 16, 70, 727, 212);
 
             Label lblHostId = new Label { Text = "Host ID:", Location = new Point(16, 30), AutoSize = true };
             Label lblHostIdValue = new Label
@@ -880,12 +1026,12 @@ namespace TurboHost
             _lblLan = new Label
             {
                 Location = new Point(300, 30),
-                Size = new Size(290, 20),
+                Size = new Size(246, 20),
                 ForeColor = Color.FromArgb(150, 165, 190),
                 Font = new Font("Segoe UI", 8.6f),
                 Text = DescribeLanAddress()
             };
-            Button btnCopyHostId = CreateButton("📋 Copy", 612, 24, 100, 28, Color.FromArgb(35, 130, 85));
+            Button btnCopyHostId = CreateButton("📋 Copy Host ID", 552, 24, 160, 28, Color.FromArgb(35, 130, 85));
             btnCopyHostId.Click += (s, e) =>
             {
                 try { Clipboard.SetText(HostId); } catch { }
@@ -897,7 +1043,7 @@ namespace TurboHost
             {
                 Text = _savedAccessKey,
                 Location = new Point(120, 62),
-                Width = 180,
+                Width = 190,
                 BackColor = Color.FromArgb(30, 35, 50),
                 ForeColor = Color.FromArgb(120, 255, 160),
                 Font = new Font("Consolas", 11f, FontStyle.Bold),
@@ -912,14 +1058,16 @@ namespace TurboHost
                 _keyApplyTimer.Stop();
                 ApplyAccessKeyToInternetAccess();
             };
+            _keyNow = _txtPin.Text.Trim();
             _txtPin.TextChanged += (s, e) =>
             {
+                _keyNow = _txtPin.Text.Trim();
                 if (!_isRunning) return;
                 _keyApplyTimer.Stop();
                 _keyApplyTimer.Start();
             };
 
-            Button btnGenKey = CreateButton("🎲 New key", 310, 60, 110, 28, Color.FromArgb(65, 85, 130));
+            Button btnGenKey = CreateButton("🎲 New key", 320, 60, 110, 28, Color.FromArgb(65, 85, 130));
             btnGenKey.Click += (s, e) =>
             {
                 _txtPin.Text = TurboProtocol.GenerateStrongAccessKey();
@@ -927,31 +1075,37 @@ namespace TurboHost
                 RememberAccessKey(_txtPin.Text);
             };
 
-            _lblTailscale = new Label
-            {
-                Text = "Tailscale: checking…",
-                Location = new Point(16, 97),
-                Size = new Size(470, 36),
-                TextAlign = ContentAlignment.MiddleLeft,
-                ForeColor = Color.FromArgb(170, 185, 210)
-            };
+            // Each way in: what it is, how it stands, and one quiet line of detail.
+            Label lblInternet = new Label { Text = "Internet:", Location = new Point(16, 99), AutoSize = true };
+            _lblDirect = CreateStateLabel(98);
+            _lblDirectDetail = CreateDetailLabel(116);
+            Button btnOptions = CreateButton("⚙ Connection options", 552, 100, 160, 28, Color.FromArgb(55, 85, 135));
+            btnOptions.Click += (s, e) => { using (ConnectionOptionsForm f = new ConnectionOptionsForm(this)) f.ShowDialog(this); };
+
+            Label lblTailscaleCaption = new Label { Text = "Tailscale:", Location = new Point(16, 140), AutoSize = true };
+            _lblTailscale = CreateStateLabel(139);
+            _lblTailscaleDetail = CreateDetailLabel(157);
+            SetState(_lblTailscale, _lblTailscaleDetail, "Tailscale", new RouteState(0, "checking…"));
+            SetState(_lblDirect, _lblDirectDetail, "Direct over the Internet", new RouteState(0, "starts with sharing"));
 
             // Tailscale is re-read every 30 s; this is for right after signing in to it or starting it.
-            Button btnCheckTailscale = CreateButton("↻ Check again", 492, 100, 104, 28, Color.FromArgb(55, 70, 100));
+            Button btnCheckTailscale = CreateButton("↻", 552, 141, 34, 28, Color.FromArgb(55, 70, 100));
+            btnCheckTailscale.AccessibleName = "Check again";
+            new ToolTip().SetToolTip(btnCheckTailscale, "Check Tailscale again");
             btnCheckTailscale.Click += async (s, e) =>
             {
                 await RefreshTailscaleAsync();
-                Log("[Tailscale] Checked again: " + _lblTailscale.Text);
+                Log("[Tailscale] Checked again: " + _lblTailscale.AccessibleName);
             };
 
-            _btnTailscale = CreateButton("📋 Copy name", 602, 100, 110, 28, Color.FromArgb(45, 95, 110));
+            _btnTailscale = CreateButton("📋 Copy name", 592, 141, 120, 28, Color.FromArgb(45, 95, 110));
             _btnTailscale.Visible = false;
             _btnTailscale.Click += (s, e) => OnTailscaleButtonClicked();
 
             // The hourly public tunnel is only a fallback for viewer PCs without Tailscale.
             _chkPublicTunnel = new CheckBox
             {
-                Location = new Point(16, 140),
+                Location = new Point(18, 181),
                 AutoSize = true,
                 ForeColor = Color.FromArgb(190, 205, 230),
                 Font = new Font("Segoe UI", 8.6f)
@@ -959,16 +1113,16 @@ namespace TurboHost
             _chkPublicTunnel.CheckedChanged += (s, e) => OnPublicTunnelBoxChanged();
             UpdateTunnelBox();
 
-            grpConnect.Controls.AddRange(new Control[] { lblHostId, lblHostIdValue, _lblLan, btnCopyHostId, lblPin, _txtPin, btnGenKey, _lblTailscale, btnCheckTailscale, _btnTailscale, _chkPublicTunnel });
+            grpConnect.Controls.AddRange(new Control[] { lblHostId, lblHostIdValue, _lblLan, btnCopyHostId, lblPin, _txtPin, btnGenKey, lblInternet, _lblDirect, _lblDirectDetail, btnOptions, lblTailscaleCaption, _lblTailscale, _lblTailscaleDetail, btnCheckTailscale, _btnTailscale, _chkPublicTunnel });
             Controls.Add(grpConnect);
 
-            _btnStartStop = CreateButton("▶ Start sharing", 16, 278, 170, 34, Color.FromArgb(34, 155, 95));
+            _btnStartStop = CreateButton("▶ Start sharing", 16, 294, 170, 34, Color.FromArgb(34, 155, 95));
             _btnStartStop.Click += async (s, e) => await ToggleServerAsync();
 
             _lblStatus = new Label
             {
                 Text = "● Not sharing",
-                Location = new Point(200, 287),
+                Location = new Point(200, 303),
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 180, 90)
@@ -977,7 +1131,7 @@ namespace TurboHost
             _chkAutoStart = new CheckBox
             {
                 Text = "Start sharing automatically when I sign in to Windows",
-                Location = new Point(18, 322),
+                Location = new Point(18, 338),
                 AutoSize = true,
                 ForeColor = Color.FromArgb(190, 205, 230)
             };
@@ -990,7 +1144,7 @@ namespace TurboHost
             _chkShowUacToViewer = new CheckBox
             {
                 Text = "Show Windows admin (UAC) prompts to the viewer",
-                Location = new Point(18, 348),
+                Location = new Point(18, 362),
                 AutoSize = true,
                 ForeColor = Color.FromArgb(190, 205, 230)
             };
@@ -998,7 +1152,7 @@ namespace TurboHost
 
             Controls.AddRange(new Control[] { _btnStartStop, _lblStatus, _chkAutoStart, _chkShowUacToViewer });
 
-            GroupBox grpLog = CreateGroupBox("Activity", 16, 380, 727, 200);
+            GroupBox grpLog = CreateGroupBox("Activity", 16, 392, 727, 214);
             _lblStats = new Label
             {
                 Text = "Viewers: 0 | Out: 0.0 KB/s | Sent: 0.0 MB",
@@ -1011,15 +1165,53 @@ namespace TurboHost
             _lstLog = new ListBox
             {
                 Location = new Point(14, 46),
-                Size = new Size(698, 144),
+                Size = new Size(698, 156),
                 BackColor = Color.FromArgb(14, 16, 22),
                 ForeColor = Color.FromArgb(200, 215, 230),
-                Font = new Font("Consolas", 8.8f),
-                BorderStyle = BorderStyle.FixedSingle
+                Font = new Font("Segoe UI", 8.6f),
+                BorderStyle = BorderStyle.FixedSingle,
+                DrawMode = DrawMode.OwnerDrawVariable, // long lines wrap; their end used to be cut off
+                IntegralHeight = false
+            };
+            _lstLog.MeasureItem += (s, e) =>
+            {
+                if (e.Index < 0) return;
+                Size needed = TextRenderer.MeasureText(e.Graphics, _lstLog.Items[e.Index].ToString(), _lstLog.Font, new Size(LogTextWidth, 0), LogTextFormat);
+                e.ItemHeight = Math.Min(250, needed.Height + 3);
+            };
+            _lstLog.DrawItem += (s, e) =>
+            {
+                if (e.Index < 0) return;
+                bool selected = (e.State & DrawItemState.Selected) != 0;
+                using (SolidBrush back = new SolidBrush(selected ? Color.FromArgb(40, 55, 85) : _lstLog.BackColor)) e.Graphics.FillRectangle(back, e.Bounds);
+                TextRenderer.DrawText(e.Graphics, _lstLog.Items[e.Index].ToString(), _lstLog.Font, new Rectangle(e.Bounds.X + 4, e.Bounds.Y + 1, LogTextWidth, e.Bounds.Height), _lstLog.ForeColor, LogTextFormat);
             };
 
             grpLog.Controls.AddRange(new Control[] { _lblStats, _lstLog });
             Controls.Add(grpLog);
+        }
+
+        private const int LogTextWidth = 668; // leaves room for the scroll bar
+        private const TextFormatFlags LogTextFormat = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
+
+        private static Label CreateStateLabel(int y)
+        {
+            return new Label { Location = new Point(118, y), Size = new Size(426, 18), AutoEllipsis = true, UseMnemonic = false, Font = new Font("Segoe UI", 9.2f, FontStyle.Bold) };
+        }
+
+        private static Label CreateDetailLabel(int y)
+        {
+            return new Label { Location = new Point(118, y), Size = new Size(426, 17), AutoEllipsis = true, UseMnemonic = false, ForeColor = Color.FromArgb(150, 165, 190), Font = new Font("Segoe UI", 8.4f) };
+        }
+
+        /// <summary>Fills a state line; a screen reader hears the way's name with it, since the caption is a separate label.</summary>
+        private static void SetState(Label state, Label detail, string way, RouteState s)
+        {
+            string shown = "● " + char.ToUpper(s.Text[0]) + s.Text.Substring(1);
+            if (state.Text != shown) state.Text = shown;
+            if (detail.Text != s.Detail) detail.Text = s.Detail;
+            state.AccessibleName = s.Spoken ?? way + ": " + s.Text + (s.Detail.Length > 0 ? ". " + s.Detail : "");
+            state.ForeColor = s.Level > 0 ? Color.FromArgb(120, 235, 170) : s.Level < 0 ? Color.FromArgb(255, 210, 120) : Color.FromArgb(170, 185, 210);
         }
 
         /// <summary>The LAN address(es) a viewer in the same office can use, for the hint next to the Host ID.</summary>
@@ -1081,44 +1273,350 @@ namespace TurboHost
         private string _lastPublishedCloudKey = "";
         private DateTime _lastCloudPublishUtc = DateTime.MinValue;
 
+        /// <summary>The names viewers can look this PC up by: the Host ID and its own domains.</summary>
+        private List<string> OwnNames()
+        {
+            List<string> names = new List<string> { HostId };
+            foreach (string d in new[] { _routes.Domain, _routes.WebMode == HostRouteSettings.WebToken || _routes.WebMode == HostRouteSettings.WebProxy ? _routes.WebDomain : "" })
+            {
+                string clean = DomainUpdater.CleanDomain(d);
+                if (clean != null && !names.Contains(clean.ToUpperInvariant())) names.Add(clean.ToUpperInvariant());
+            }
+            return names;
+        }
+
+        /// <summary>The addresses beyond this PC's own ones: opened router port, peer-to-peer, web tunnel.</summary>
+        private List<string> MoreAddresses()
+        {
+            List<string> more = new List<string>();
+            PortMapper port = _portMapper;
+            IPEndPoint opened = port != null && port.State == PortState.Open ? port.External : null;
+            if (opened != null) more.Add(opened.ToString());
+            PeerHost peer = _peerHost;
+            if (peer != null) foreach (IPEndPoint ep in peer.EndPoints()) more.Add(PeerDialer.Scheme + ep);
+            string web = WebAddress();
+            if (web.Length > 0) more.Add(web);
+            return more;
+        }
+
+        private string WebAddress()
+        {
+            if (_routes.WebMode == HostRouteSettings.WebProxy) return _webDoor != null ? "wss://" + _routes.WebDomain : "";
+            CloudflareTunnel tunnel = _webTunnel;
+            return tunnel != null ? tunnel.Url : "";
+        }
+
+        /// <summary>Any thread. Publishes shortly, together with other changes that are just happening.</summary>
+        private void SchedulePublish()
+        {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(SchedulePublish)); } catch (InvalidOperationException) { }
+                return;
+            }
+            if (!_isRunning || IsDisposed) return;
+            _publishTimer.Stop();
+            // The directory takes about 250 notes a day per public address. An address that keeps changing (some
+            // routers) must not use them up: after a dozen within an hour, one every 10 minutes.
+            lock (_publishTimes)
+            {
+                while (_publishTimes.Count > 0 && DateTime.UtcNow - _publishTimes.Peek() > TimeSpan.FromHours(1)) _publishTimes.Dequeue();
+                _publishTimer.Interval = _publishTimes.Count < 12 ? 1200 : 600000;
+            }
+            _publishTimer.Start();
+        }
+
         /// <summary>Safe from any thread: the text boxes are read through Invoke when needed.</summary>
         private async Task PublishTicketToCloudDirectoryAsync(bool force = false)
         {
-            string room = HostId;
-            string pin = InvokeRequired ? (string)Invoke(new Func<string>(() => _txtPin.Text.Trim())) : _txtPin.Text.Trim();
+            string pin = GetPinThreadSafe();
 
             // The directory is found by Host ID (the machine name) + key: under a weak key anyone could read
             // this PC's addresses.
             if (IsInternetRefusedForKey(pin)) return;
 
-            string ticket = SmartRouteEngine.BuildSmartConnectTicket(_port, _activePublicTunnelEndpoint);
+            List<string> names = OwnNames();
+            string ticket = SmartRouteEngine.BuildSmartConnectTicket(_port, _activePublicTunnelEndpoint, MoreAddresses());
 
-            string publishKey = room + "|" + pin + "|" + ticket;
+            string publishKey = string.Join(",", names) + "|" + pin + "|" + ticket;
             if (!force && publishKey == _lastPublishedCloudKey && DateTime.UtcNow - _lastCloudPublishUtc < CloudKeepAliveInterval)
             {
                 return;
             }
+            _lastPublishedCloudKey = publishKey; // also keeps a second caller from publishing the same at this moment
 
-            Log(string.Format("[Cloud Discovery] Publishing AES-256 encrypted endpoints for Host ID '{0}'...", room));
             // Key derivation and the HTTP request (whose DNS lookup is synchronous) run off the UI thread.
-            string error = await Task.Run(() => SmartRouteEngine.PublishHostTicketToCloudAsync(room, pin, ticket));
+            string error = null;
+            foreach (string name in names)
+            {
+                string n = name;
+                error = await Task.Run(() => SmartRouteEngine.PublishHostTicketToCloudAsync(n, pin, ticket)) ?? error;
+            }
+            lock (_publishTimes) _publishTimes.Enqueue(DateTime.UtcNow);
             if (error == null)
             {
-                _lastPublishedCloudKey = publishKey;
                 _lastCloudPublishUtc = DateTime.UtcNow;
-                if (string.IsNullOrEmpty(_activePublicTunnelEndpoint))
-                {
-                    Log(string.Format("[Cloud Discovery] Host ID '{0}' published with LAN endpoints only; Internet access is ready once the tunnel is up.", room));
-                }
-                else
-                {
-                    Log(string.Format("[Cloud Discovery READY] Client can now type Host ID '{0}' and access key '{1}' from anywhere on the Internet!", room, pin));
-                }
+                string ways = DescribeWays();
+                string line = ways.Length == 0
+                    ? "[Directory] Host ID '" + HostId + "' published for this network; no way in from the Internet is open yet."
+                    : "[Directory READY] Viewers can type '" + string.Join("' or '", names) + "' with the access key from anywhere: " + ways + ".";
+                if (line != _lastDirectoryLine) Log(line);
+                _lastDirectoryLine = line;
             }
             else
             {
-                Log("[Cloud Discovery] Publish failed (" + error + "). LAN AUTO and the Smart Ticket still work.");
+                if (_lastPublishedCloudKey == publishKey) _lastPublishedCloudKey = "";
+                Log("[Directory] Publishing this PC's addresses failed (" + error + "). Viewers on this network and over Tailscale are not affected.");
             }
+        }
+
+        private string _lastDirectoryLine = "";
+
+        /// <summary>The ways in from the Internet that are open now, for the log.</summary>
+        private string DescribeWays()
+        {
+            List<string> ways = new List<string>();
+            PeerHost peer = _peerHost;
+            if (peer != null && peer.EndPoints().Count > 0) ways.Add("directly (peer-to-peer)");
+            PortMapper port = _portMapper;
+            if (port != null && port.State == PortState.Open) ways.Add("router port");
+            if (_tailscale.IsRunning) ways.Add("Tailscale");
+            if (WebAddress().Length > 0) ways.Add("web tunnel");
+            if (_activePublicTunnelEndpoint.Length > 0) ways.Add("public tunnel");
+            return string.Join(", ", ways);
+        }
+
+        // ------------------------------------------------------------------ direct ways, domain, web tunnel
+
+        internal int WebDoorPort { get { return _port < 65535 ? _port + 1 : _port - 1; } }
+        internal bool HasCloudflared { get { return CloudflareTunnel.FindProgram() != null; } }
+
+        /// <summary>UI thread. The user saved the connection options.</summary>
+        internal void OnRouteSettingsSaved()
+        {
+            _routes = HostRouteSettings.Load();
+            Log("[Options] Connection options saved.");
+            ApplyInternetRoutes();
+            SchedulePublish();
+        }
+
+        /// <summary>
+        /// UI thread. Starts, restarts or stops every way in so that it matches the options, the access key and
+        /// whether this PC is sharing. Nothing here opens under a weak key.
+        /// </summary>
+        private void ApplyInternetRoutes()
+        {
+            if (IsDisposed) return;
+            string key = _txtPin.Text.Trim();
+            bool open = _isRunning && !IsInternetRefusedForKey(key);
+            int port = _port;
+            CancellationTokenSource server = _serverCts;
+
+            string want = open && _routes.Direct ? key + "\n" + string.Join(",", OwnNames()) : null;
+            if (want != _peerHostFor)
+            {
+                PeerHost old = _peerHost;
+                _peerHost = null;
+                UdpEndpoint socket = null;
+                if (old != null)
+                {
+                    if (!_isRunning) old.Dispose(); // sharing stopped: ends its sessions too
+                    else
+                    {
+                        // Viewers who are connected this way stay connected, as those on the other ways do.
+                        socket = old.Release();
+                        if (want == null) socket.Retire();
+                    }
+                }
+                _peerHostFor = want;
+                if (want != null)
+                {
+                    try
+                    {
+                        CancellationToken token = server.Token;
+                        PeerHost fresh = new PeerHost(port, OwnNames(), key, link => { Task session = HandleClientSessionAsync(link, token); }, Log, socket);
+                        fresh.Changed += OnRouteChanged;
+                        _peerHost = fresh;
+                    }
+                    catch (Exception ex)
+                    {
+                        _peerHostFor = null;
+                        Log("[Direct] Direct connections could not be started: " + ex.Message);
+                    }
+                }
+            }
+
+            want = open && _routes.RouterPort ? "on" : null;
+            if (want != _portMapperFor)
+            {
+                PortMapper old = _portMapper;
+                _portMapper = null;
+                if (old != null) old.Stop(false);
+                _portMapperFor = want;
+                if (want != null)
+                {
+                    PortMapper fresh = new PortMapper(port, PublicIPv4, Log);
+                    _portMapper = fresh;
+                    fresh.Changed += OnRouteChanged;
+                }
+            }
+
+            want = open && DomainUpdater.CleanDomain(_routes.Domain) != null ? _routes.Domain + "\n" + _routes.DomainProvider + "\n" + _routes.DomainSecret : null;
+            if (want != _domainUpdaterFor)
+            {
+                DomainUpdater old = _domainUpdater;
+                _domainUpdater = null;
+                if (old != null) old.Dispose();
+                _domainUpdaterFor = want;
+                if (want != null)
+                {
+                    DomainUpdater fresh = new DomainUpdater(_routes.Domain, _routes.DomainProvider, _routes.DomainSecret, PublicIPv4ForDomain, PublicIPv6, Log);
+                    _domainUpdater = fresh;
+                    fresh.Changed += ShowDirectLineSoon;
+                }
+            }
+
+            string mode = open ? _routes.WebMode : HostRouteSettings.WebOff;
+            want = mode != HostRouteSettings.WebOff ? "on" : null;
+            if (want != _webDoorFor)
+            {
+                if (_webDoor != null) { _webDoor.Dispose(); _webDoor = null; }
+                _webDoorFor = want;
+                if (want != null)
+                {
+                    CancellationToken token = server.Token;
+                    Action<TurboLink> onLink = link => { Task session = HandleClientSessionAsync(link, token); };
+                    try { _webDoor = new WebSocketServer(WebDoorPort, onLink); }
+                    catch (SocketException ex)
+                    {
+                        _webDoorFor = null;
+                        Log("[Web tunnel] Port " + WebDoorPort + " on this PC is in use (" + ex.Message + "); the web tunnel stays off.");
+                    }
+                }
+            }
+            bool runs = _webDoor != null && (mode == HostRouteSettings.WebQuick || mode == HostRouteSettings.WebToken);
+            want = runs ? mode + "\n" + (mode == HostRouteSettings.WebToken ? _routes.WebDomain + "\n" + _routes.WebSecret : "") : null;
+            if (want != _webTunnelFor)
+            {
+                CloudflareTunnel old = _webTunnel;
+                _webTunnel = null;
+                if (old != null) old.Dispose();
+                _webTunnelFor = want;
+                if (want != null)
+                {
+                    string exe = CloudflareTunnel.FindProgram();
+                    if (exe == null)
+                    {
+                        _webTunnelFor = null; // looked for again at the next change or start
+                        Log("[Cloudflare] The program cloudflared was not found on this PC. Install it (Connection options has the link), then save the options again.");
+                    }
+                    else
+                    {
+                        CloudflareTunnel fresh = new CloudflareTunnel(exe, _webDoor.Port, _routes.WebDomain, mode == HostRouteSettings.WebToken ? _routes.WebSecret : "", Log);
+                        _webTunnel = fresh;
+                        fresh.Changed += OnRouteChanged;
+                    }
+                }
+            }
+            ShowDirectLine();
+        }
+
+        /// <summary>Any thread. An address of one of the ways changed.</summary>
+        private void OnRouteChanged()
+        {
+            DomainUpdater domain = _domainUpdater;
+            if (domain != null) domain.CheckNow();
+            ShowDirectLineSoon();
+            SchedulePublish();
+        }
+
+        private void ShowDirectLineSoon()
+        {
+            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(ShowDirectLine)); } catch (InvalidOperationException) { }
+        }
+
+        private IPAddress PublicIPv4()
+        {
+            PeerHost peer = _peerHost;
+            if (peer != null && peer.PublicEndPoint != null) return peer.PublicEndPoint.Address;
+            return peer != null ? null : StunServers.PublicAddress();
+        }
+
+        /// <summary>An address shared with the provider's other customers leads nowhere: better no IPv4 address in the domain.</summary>
+        private IPAddress PublicIPv4ForDomain()
+        {
+            PortMapper port = _portMapper;
+            if (port != null && port.State == PortState.SharedAddress && PublicIPv6() != null) return null;
+            return PublicIPv4();
+        }
+
+        private static IPAddress PublicIPv6() { return LocalAddresses.PublicIPv6().FirstOrDefault(); }
+
+        private void ShowDirectLine()
+        {
+            if (IsDisposed) return;
+            RouteState s = DescribeDirect();
+            List<string> extra = new List<string>();
+            PortMapper port = _portMapper;
+            if (port != null && port.State == PortState.Open) extra.Add("router port");
+            if (WebAddress().Length > 0) extra.Add("web tunnel");
+            DomainUpdater domain = _domainUpdater;
+            if (domain != null && domain.Ok) extra.Add(_routes.Domain);
+            string detail = s.Detail;
+            if (extra.Count > 0) detail = (s.Level > 0 ? "Also open: " : "But open: ") + string.Join(", ", extra) + ".";
+            if (domain != null && !domain.Ok) detail = (extra.Count > 0 ? detail + "  " : "") + "Not ready: " + _routes.Domain + ".";
+            SetState(_lblDirect, _lblDirectDetail, "Direct over the Internet", new RouteState(s.Level, s.Text, detail));
+        }
+
+        private bool KeyTooWeak { get { return AccessKeyStore.WhyTooWeakForInternet(_txtPin.Text.Trim()) != null; } }
+
+        internal RouteState DescribeDirect()
+        {
+            if (!_routes.Direct) return new RouteState(0, "off", "Viewers need another way in from the Internet.");
+            if (!_isRunning) return new RouteState(0, "starts with sharing");
+            if (KeyTooWeak) return new RouteState(-1, "off", "The access key is too weak for the Internet. Click 'New key'.");
+            PeerHost peer = _peerHost;
+            switch (peer == null ? PeerReadiness.Off : peer.Readiness)
+            {
+                case PeerReadiness.Ready: return new RouteState(1, "ready", "Viewers type the Host ID and the access key. Nothing to set up.");
+                case PeerReadiness.Strict: return new RouteState(-1, "ready for most viewers", "This network makes it harder; a second way in helps.");
+                case PeerReadiness.NoUdp: return new RouteState(-1, "not possible on this network", "It blocks direct connections, or is offline. Use another way in.");
+                case PeerReadiness.NoDirectory: return new RouteState(-1, "waiting for the directory service", "It cannot be reached right now; trying again.");
+                case PeerReadiness.Starting: return new RouteState(0, "checking this network…");
+                default: return new RouteState(-1, "could not be started", "The activity list below says why.");
+            }
+        }
+
+        internal RouteState DescribeRouter()
+        {
+            if (!_routes.RouterPort) return new RouteState(0, "Off");
+            PortMapper port = _portMapper;
+            if (port == null) return new RouteState(0, KeyTooWeak ? "Off, because the access key is too weak" : "Starts with sharing");
+            switch (port.State)
+            {
+                case PortState.Open: return new RouteState(1, "Open: " + port.External);
+                case PortState.SharedAddress: return new RouteState(-1, "Opened, but your provider shares one address between customers, so it cannot be reached. Use another way.");
+                case PortState.NotSupported: return new RouteState(-1, "The router did not do it. Turn on UPnP there, or forward TCP port " + _port + " to this PC yourself.");
+                default: return new RouteState(0, "Asking the router…");
+            }
+        }
+
+        internal RouteState DescribeDomain()
+        {
+            if (_routes.Domain.Length == 0) return new RouteState(0, "No domain set");
+            DomainUpdater d = _domainUpdater;
+            if (d == null) return new RouteState(0, KeyTooWeak ? "Off, because the access key is too weak" : "Starts with sharing");
+            return new RouteState(d.Ok ? 1 : -1, _routes.Domain + ": " + d.Status);
+        }
+
+        internal RouteState DescribeWeb()
+        {
+            if (_routes.WebMode == HostRouteSettings.WebOff) return new RouteState(0, "Off");
+            if (!_isRunning || KeyTooWeak) return new RouteState(0, KeyTooWeak ? "Off, because the access key is too weak" : "Starts with sharing");
+            if (_webDoor == null) return new RouteState(-1, "Port " + WebDoorPort + " on this PC is used by another program");
+            string address = WebAddress();
+            if (address.Length > 0) return new RouteState(1, "Open: " + address);
+            return _webTunnel == null ? new RouteState(-1, "cloudflared is not installed on this PC") : new RouteState(0, "Opening the tunnel…");
         }
 
         /// <summary>
@@ -1159,7 +1657,8 @@ namespace TurboHost
         private void ShowListeningStatus(bool internetAllowed)
         {
             _lblStatus.Text = "● Sharing on port " + _listenPort +
-                (internetAllowed ? " — LAN and Internet" : " — LAN only (access key too weak for the Internet)");
+                (internetAllowed ? " — LAN and Internet" : " — this network only (access key too weak for the Internet)");
+            _lblStatus.ForeColor = internetAllowed ? Color.FromArgb(95, 245, 155) : Color.FromArgb(255, 210, 120);
         }
 
         /// <summary>UI thread. Brings the tunnel and cloud directory in line with the key now in the box.</summary>
@@ -1170,6 +1669,7 @@ namespace TurboHost
             RememberAccessKey(key);
             bool refused = IsInternetRefusedForKey(key);
             ShowListeningStatus(!refused);
+            ApplyInternetRoutes();
             if (refused)
             {
                 Process tunnel = _tunnelProc;
@@ -1188,7 +1688,7 @@ namespace TurboHost
                 return;
             }
             StartBuiltInPublicSshTunnel();
-            Task publish = PublishTicketToCloudDirectoryAsync();
+            SchedulePublish();
         }
 
         /// <summary>UI thread. Re-reads Tailscale (off the UI thread) and applies the public-tunnel decision.</summary>
@@ -1218,31 +1718,27 @@ namespace TurboHost
 
         private void ShowTailscaleLine(TailscaleStatus st)
         {
+            RouteState s;
+            _btnTailscale.Visible = st.State == TailscaleState.Running || st.State == TailscaleState.NotInstalled;
             switch (st.State)
             {
                 case TailscaleState.Running:
-                    _lblTailscale.Text = TailscaleInfo.HostLine(st, Environment.MachineName);
-                    _lblTailscale.ForeColor = Color.FromArgb(120, 235, 170);
+                    string address = !st.MagicDnsEnabled || string.IsNullOrEmpty(st.DnsName) ? st.IPv4 : st.DnsName + "  ·  " + st.IPv4;
+                    s = new RouteState(1, "on", st.MagicDnsEnabled ? address : address + "  (MagicDNS is off, so names do not work)") { Spoken = TailscaleInfo.HostLine(st, Environment.MachineName) };
                     _btnTailscale.Text = "📋 Copy name";
-                    _btnTailscale.Visible = true;
                     break;
                 case TailscaleState.Starting:
-                    _lblTailscale.Text = "Tailscale is starting…";
-                    _lblTailscale.ForeColor = Color.FromArgb(170, 185, 210);
-                    _btnTailscale.Visible = false;
+                    s = new RouteState(0, "starting…");
                     break;
                 case TailscaleState.NotInstalled:
-                    _lblTailscale.Text = "For a permanent Internet address, install Tailscale on this PC and the viewer PC (same account).";
-                    _lblTailscale.ForeColor = Color.FromArgb(255, 210, 120);
+                    s = new RouteState(0, "not installed", "Optional: one more way in, for networks that block direct connections.");
                     _btnTailscale.Text = "⬇ Get Tailscale";
-                    _btnTailscale.Visible = true;
                     break;
                 default:
-                    _lblTailscale.Text = "Tailscale is installed but not connected — open Tailscale and sign in.";
-                    _lblTailscale.ForeColor = Color.FromArgb(255, 210, 120);
-                    _btnTailscale.Visible = false;
+                    s = new RouteState(0, "not connected", "Open the Tailscale app and sign in to use it.");
                     break;
             }
+            SetState(_lblTailscale, _lblTailscaleDetail, "Tailscale", s);
         }
 
         private void OnTailscaleButtonClicked()
@@ -1302,7 +1798,7 @@ namespace TurboHost
             _updatingTunnelBox = true;
             try
             {
-                _chkPublicTunnel.Text = "Also allow viewers without Tailscale (public tunnel, address changes every hour)" +
+                _chkPublicTunnel.Text = "Also allow viewers without Tailscale through a public tunnel (slower fallback)" +
                                         (_tunnelSwitch.IsAutomatic ? " (automatic)" : "");
                 _chkPublicTunnel.Checked = _isRunning ? _tunnelWanted : TurboSettings.Get("publicTunnel", "auto") == "on";
             }
@@ -1394,6 +1890,7 @@ namespace TurboHost
                 try
                 {
                     proc.Start();
+                    ChildPrograms.Tie(proc);
                 }
                 catch
                 {
@@ -1496,10 +1993,7 @@ namespace TurboHost
             if (IsDisposed || !IsHandleCreated) return;
             try
             {
-                BeginInvoke(new Action(async () =>
-                {
-                    await PublishTicketToCloudDirectoryAsync();
-                }));
+                BeginInvoke(new Action(SchedulePublish));
             }
             catch (InvalidOperationException) { }
         }
@@ -1515,6 +2009,7 @@ namespace TurboHost
                 {
                     _commandLineKey = args[i + 1].Trim();
                     _txtPin.Text = _commandLineKey;
+                    _keyNow = _commandLineKey;
                 }
                 if (args[i] == "--no-autostart") autoStart = false;
             }
@@ -1534,10 +2029,11 @@ namespace TurboHost
 
             if (_chkShowUacToViewer != null)
             {
-                _chkShowUacToViewer.Enabled = isAdmin;
+                // Not disabled: Windows writes disabled text in black, unreadable on this background. A click explains.
+                _chkShowUacToViewer.ForeColor = isAdmin ? Color.FromArgb(190, 205, 230) : Color.FromArgb(120, 132, 155);
                 _chkShowUacToViewer.Text = isAdmin
                     ? "Show Windows admin (UAC) prompts to the viewer"
-                    : "Show Windows admin (UAC) prompts to the viewer  —  run as admin first";
+                    : "Show Windows admin (UAC) prompts to the viewer (needs 'Run as admin')";
                 _suppressUacBoxEvent = true;
                 _chkShowUacToViewer.Checked = isAdmin && !NativeInputInjector.IsUacPromptOnSecureDesktop();
                 _suppressUacBoxEvent = false;
@@ -1602,15 +2098,14 @@ namespace TurboHost
             // 1. Automatically open Windows Firewall inbound rule (if running as Admin)
             if (NativeInputInjector.IsRunningAsAdmin())
             {
-                bool fwOk = NetworkHelper.EnsureFirewallRule("TurboRemote_Host_TCP", port);
-                NetworkHelper.EnsureFirewallRule("TurboRemote_Host_UDP", SmartRouteEngine.DiscoveryUdpPort);
+                bool fwOk = NetworkHelper.EnsureFirewallRule("TurboRemote_Host_TCP", port, "TCP");
+                NetworkHelper.EnsureFirewallRule("TurboRemote_Host_UDP", SmartRouteEngine.DiscoveryUdpPort, "UDP");
+                NetworkHelper.EnsureFirewallRule("TurboRemote_Host_Direct", port, "UDP");
                 if (fwOk)
                 {
-                    Log("[Auto-Port] Windows Firewall opened automatically for TCP port " + port + " & UDP " + SmartRouteEngine.DiscoveryUdpPort + ".");
+                    Log("[Auto-Port] Windows Firewall opened automatically for TCP and UDP port " + port + " and UDP " + SmartRouteEngine.DiscoveryUdpPort + ".");
                 }
             }
-
-            // (The old "UPnP" step is gone: it only found the router and never mapped a port.)
 
             // 2. Decide about the public tunnel from Tailscale's state (re-checked every 30 s by the timer). The
             //    tunnel only opens when that decision wants it and the access key is strong enough.
@@ -1618,9 +2113,15 @@ namespace TurboHost
 
             // 3. Every 4 minutes, re-publish the Cloud Rendezvous ticket if it changed (new LAN IP, PIN or Host ID)
             //    or the keep-alive is due, so Internet clients can always find this Host.
+            PeerHost peer = _peerHost;
+            for (int i = 0; i < 30 && peer != null && peer.Readiness == PeerReadiness.Starting; i++)
+            {
+                try { await Task.Delay(100, ct); } catch { return; } // its address belongs in the first note
+            }
             while (_isRunning && !ct.IsCancellationRequested)
             {
-                await PublishTicketToCloudDirectoryAsync();
+                try { await PublishTicketToCloudDirectoryAsync(); }
+                catch (Exception ex) { LogBlocked("publish", "[Directory] Publishing failed: " + ex.Message); }
                 try
                 {
                     await Task.Delay(240000, ct);
@@ -1630,6 +2131,30 @@ namespace TurboHost
                     break;
                 }
             }
+        }
+
+        /// <summary>
+        /// Listens on IPv4 and IPv6 at once. Many providers give no public IPv4 address any more but do give IPv6,
+        /// so there IPv6 is the way in without any help from outside.
+        /// </summary>
+        private static TcpListener OpenListener(int port)
+        {
+            if (Socket.OSSupportsIPv6)
+            {
+                TcpListener both = new TcpListener(IPAddress.IPv6Any, port);
+                try
+                {
+                    both.Server.DualMode = true;
+                    both.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    both.Start();
+                    return both;
+                }
+                catch (SocketException) { both.Stop(); } // IPv6 switched off in Windows: IPv4 alone
+            }
+            TcpListener v4 = new TcpListener(IPAddress.Any, port);
+            v4.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            v4.Start();
+            return v4;
         }
 
         private async Task StartServerAsync()
@@ -1651,10 +2176,8 @@ namespace TurboHost
             try
             {
                 _serverCts = cts;
-                listener = new TcpListener(IPAddress.Any, port);
+                listener = OpenListener(port);
                 _listener = listener;
-                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                listener.Start();
                 started = true;
 
                 // Start zero-config UDP LAN Auto-Discovery Beacon on port 9878
@@ -1672,22 +2195,22 @@ namespace TurboHost
                 _listenPort = port;
                 _lblStatus.ForeColor = Color.FromArgb(95, 245, 155);
 
-                Log(string.Format("[Server] TurboHost listening on 0.0.0.0:{0} (Host ID: {1}, access key: {2})", port, HostId, _txtPin.Text));
+                Log(string.Format("[Server] Sharing on port {0} (Host ID: {1}, access key: {2})", port, HostId, _txtPin.Text));
                 RememberAccessKey(_txtPin.Text);
                 _lastRefusedKey = null; // say again on every start why Internet access is off
                 ShowListeningStatus(!IsInternetRefusedForKey(_txtPin.Text.Trim()));
+                _routes = HostRouteSettings.Load();
+                _lastPublishedCloudKey = "";
+                ApplyInternetRoutes();
 
                 // Open Windows Firewall, start the public tunnel when wanted, and publish the addresses to the cloud directory.
                 // Pass THIS server's token so a quick Stop + Start cannot leave two publish loops running.
                 CancellationToken autoToken = cts.Token;
                 Task.Run(() => AutoOpenFirewallAndTunnelAsync(port, autoToken));
 
-                while (!cts.Token.IsCancellationRequested)
-                {
-                    TcpClient client = await listener.AcceptTcpClientAsync();
-                    CancellationToken sessionToken = cts.Token;
-                    Task.Run(() => HandleClientSessionAsync(client, sessionToken));
-                }
+                TcpListener open = listener;
+                Task accepting = Task.Run(() => AcceptLoopAsync(open, autoToken));
+                await Task.Yield();
             }
             catch (Exception ex)
             {
@@ -1705,6 +2228,39 @@ namespace TurboHost
             }
         }
 
+        /// <summary>
+        /// Off the window's thread, so a busy window keeps nobody waiting. Somebody who connects and hangs up at once
+        /// makes the accept itself fail; that used to stop sharing altogether until someone came to this PC.
+        /// </summary>
+        private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
+        {
+            int failures = 0;
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    failures = 0;
+                }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    if (!(ex is SocketException) || ++failures > 50)
+                    {
+                        // The listener itself is broken: open a new one.
+                        Log("[Server] Listening failed (" + ex.Message + "); starting again.");
+                        try { BeginInvoke(new Action(() => { if (_isRunning && ReferenceEquals(listener, _listener)) { StopServer(); Task again = StartServerAsync(); } })); }
+                        catch (InvalidOperationException) { }
+                        return;
+                    }
+                    Thread.Sleep(failures < 10 ? 5 : 200);
+                    continue;
+                }
+                Task session = Task.Run(() => HandleClientSessionAsync(new TcpTurboLink(client), ct));
+            }
+        }
+
         private void StopServer()
         {
             try
@@ -1718,12 +2274,13 @@ namespace TurboHost
                 }
             }
             catch { }
+            ApplyInternetRoutes(); // not sharing: closes them all
 
             _btnStartStop.Text = "▶ Start sharing";
             _btnStartStop.BackColor = Color.FromArgb(34, 155, 95);
             _lblStatus.Text = "● Not sharing";
             _lblStatus.ForeColor = Color.FromArgb(255, 180, 90);
-            Log("[Server] Listener and Internet tunnel stopped.");
+            Log("[Server] Sharing stopped; every way in is closed.");
         }
 
         // Signed-in sessions, so a new sign-in can close the dead ones (see CloseSilentSessions).
@@ -1752,36 +2309,89 @@ namespace TurboHost
             }
         }
 
-        private async Task HandleClientSessionAsync(TcpClient client, CancellationToken ct)
+        /// <summary>
+        /// A place for a connection that has not signed in yet; false when too many are waiting. With a port open to the
+        /// Internet, strangers could otherwise keep thousands of half-open sign-ins here.
+        /// </summary>
+        /// <param name="pool">Connections of one sort share a limit; null for this network, which has only the limit per address.</param>
+        private bool TakeSignInPlace(string address, string pool)
         {
-            string remoteEp = client.Client.RemoteEndPoint != null ? client.Client.RemoteEndPoint.ToString() : "Unknown";
-            // Split(':') turned every IPv6 peer ("[2001:db8::1]:5000") into "[", sharing one lockout bucket.
-            IPEndPoint remoteIpEp = client.Client.RemoteEndPoint as IPEndPoint;
-            string remoteIpOnly = remoteIpEp != null ? remoteIpEp.Address.ToString() : remoteEp;
-            // Every Internet client arrives from 127.0.0.1 through the tunnel's ssh.exe, so a loopback address
+            lock (_signingIn)
+            {
+                int mine, all = 0;
+                _signingIn.TryGetValue(address, out mine);
+                if (pool != null) _signingIn.TryGetValue(pool, out all);
+                if (mine >= MaxSigningInPerAddress || all >= MaxSigningIn) return false;
+                _signingIn[address] = mine + 1;
+                if (pool != null) _signingIn[pool] = all + 1;
+                return true;
+            }
+        }
+
+        private void FreeSignInPlace(string address, string pool)
+        {
+            lock (_signingIn)
+            {
+                foreach (string counted in new[] { address, pool })
+                {
+                    int n;
+                    if (counted == null || !_signingIn.TryGetValue(counted, out n)) continue;
+                    if (n <= 1) _signingIn.Remove(counted); else _signingIn[counted] = n - 1;
+                }
+            }
+        }
+
+        private async Task HandleClientSessionAsync(TurboLink client, CancellationToken ct)
+        {
+            string remoteEp = client.RemoteText;
+            IPAddress remoteIp = client.RemoteEndPoint != null ? client.RemoteEndPoint.Address : null;
+            // Every tunnel user arrives from 127.0.0.1 through the tunnel's program, so a loopback address
             // says nothing about who is connecting: a per-IP lockout there locked out all Internet users at once.
-            bool sharedAddress = remoteIpEp != null && SharedAddressThrottle.IsSharedAddress(remoteIpEp.Address);
+            bool knocked = client is UdpLink; // has already shown that it knows the key, and comes through no tunnel
+            bool sharedAddress = !knocked && remoteIp != null && SharedAddressThrottle.IsSharedAddress(remoteIp);
+            bool publicAddress = NetAddress.IsPublic(remoteIp);
+            bool ownNetwork = publicAddress && remoteIp.AddressFamily == AddressFamily.InterNetworkV6 && NetAddress.IsOnOwnIPv6Network(remoteIp, LocalAddresses.All());
+            bool stranger = publicAddress && !ownNetwork && !knocked;
+            string remoteIpOnly = NetAddress.LockoutBucket(remoteIp, ownNetwork);
 
             int lockoutRemaining;
             if (!sharedAddress && BruteForceProtector.IsIpLockedOut(remoteIpOnly, out lockoutRemaining))
             {
-                Log(string.Format("[Security BLOCKED] IP {0} is locked out for {1}s due to failed attempts.", remoteIpOnly, lockoutRemaining));
-                try { client.Close(); } catch { }
+                LogBlocked(remoteIpOnly, string.Format("[Security BLOCKED] IP {0} is locked out for {1}s due to failed attempts.", remoteIpOnly, lockoutRemaining));
+                client.Close();
+                return;
+            }
+
+            // A weak key keeps this PC off the Internet: that must also hold for a port somebody forwarded by hand and
+            // for IPv6, where every PC has a public address.
+            if (stranger && AccessKeyStore.WhyTooWeakForInternet(GetPinThreadSafe()) != null)
+            {
+                LogBlocked(remoteIpOnly, "[Security BLOCKED] " + remoteIpOnly + " tried to connect from the Internet. With this weak access key only this network may connect; click 'New key' for a strong one.");
+                client.Close();
+                return;
+            }
+
+            // Tunnels and direct connections have a limit of their own each, so a flood through one way leaves the others
+            // open; this network and viewers who knocked are not part of either.
+            string place = sharedAddress ? "tunnel " + remoteEp : remoteIpOnly;
+            string pool = sharedAddress ? "all tunnels" : stranger ? "all direct" : null;
+            bool hasPlace = TakeSignInPlace(place, pool);
+            if (!hasPlace)
+            {
+                client.Close(); // not logged: a flood would fill the log as well
                 return;
             }
 
             Interlocked.Increment(ref _connectedClients);
             if (sharedAddress) Interlocked.Increment(ref _tunnelSessions);
-            Log("[Connect] Incoming TLS-Grade E2EE connection from " + remoteEp);
+            Log("[Connect] Incoming connection from " + remoteEp);
 
             try
             {
-                client.NoDelay = true;
-                client.SendBufferSize = 256 * 1024;
-                client.ReceiveBufferSize = 256 * 1024;
-                NetworkHelper.EnableKeepAlive(client.Client);
+                TcpTurboLink tcp = client as TcpTurboLink;
+                if (tcp != null) tcp.Tune();
 
-                using (NetworkStream stream = client.GetStream())
+                using (Stream stream = client.Stream)
                 using (SemaphoreSlim writeLock = new SemaphoreSlim(1, 1))
                 {
                     // 1. Send 32-byte Cryptographic Challenge (16B Salt + 16B Nonce)
@@ -1808,7 +2418,7 @@ namespace TurboHost
                         signIn.CancelAfter(SignInTimeoutMs);
                         try
                         {
-                            authPacket = await TurboProtocol.ReadPacketAsync(stream, signIn.Token);
+                            authPacket = await TurboProtocol.ReadPacketAsync(stream, signIn.Token, null, TurboProtocol.MaxSignInPacket);
                         }
                         catch (Exception)
                         {
@@ -1823,14 +2433,14 @@ namespace TurboHost
                         return;
                     }
 
-                    SharedAddressThrottle.Turn turn = null;
-                    if (sharedAddress)
+                    GuessThrottle.Turn turn = null;
+                    if (sharedAddress || (stranger && PublicAddressThrottle.Guesses.FailureStreak >= PublicAddressThrottle.FreeFailures))
                     {
-                        turn = await SharedAddressThrottle.WaitForTurnAsync(ct);
+                        turn = await (sharedAddress ? SharedAddressThrottle.WaitForTurnAsync(ct) : PublicAddressThrottle.Guesses.WaitForTurnAsync(ct));
                         if (turn == null)
                         {
                             await TurboProtocol.SendPacketAsync(stream, writeLock, PacketType.AuthResult, Encoding.UTF8.GetBytes("FAIL:Host is busy checking other sign-ins from the Internet. Try again in a minute."), ct);
-                            Log("[Security] Too many sign-ins waiting via loopback/Internet tunnel; turned away " + remoteEp + ".");
+                            LogBlocked("busy", "[Security] Too many sign-ins from the Internet are waiting; turned away " + remoteEp + ".");
                             return;
                         }
                     }
@@ -1842,6 +2452,7 @@ namespace TurboHost
                         sec = new SecurityContext(GetPinThreadSafe(), salt16, challenge16);
                         byte[] expectedClientProof = sec.ComputeHandshakeProof(challenge16, "CLIENT_AUTH_V2");
                         keyIsRight = TurboProtocol.ConstantTimeEquals(authPacket.Value.Value, expectedClientProof);
+                        if (stranger && turn == null) turn = PublicAddressThrottle.Guesses.CountOnly();
                         if (turn != null) turn.RecordResult(keyIsRight);
                     }
                     catch
@@ -1885,6 +2496,8 @@ namespace TurboHost
 
                         ClientSessionHandler session = new ClientSessionHandler(client, stream, writeLock, sec, Log, AddBytesSent, BuildElevatedRestartArgs);
                         CloseSilentSessions();
+                        FreeSignInPlace(place, pool);
+                        hasPlace = false;
                         lock (_sessions) { _sessions.Add(session); }
                         try
                         {
@@ -1903,6 +2516,7 @@ namespace TurboHost
             }
             finally
             {
+                if (hasPlace) FreeSignInPlace(place, pool);
                 Interlocked.Decrement(ref _connectedClients);
                 // The last viewer on the tunnel left: a close that was waiting for them can happen now.
                 if (sharedAddress && Interlocked.Decrement(ref _tunnelSessions) == 0 && _tunnelStopPending && !IsDisposed)
@@ -1947,6 +2561,15 @@ namespace TurboHost
         {
             // Stop first so the tunnel watchdog does not schedule a restart when the tunnel is killed below.
             _isRunning = false;
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            try { _publishTimer.Dispose(); } catch { }
+            try { _networkTimer.Dispose(); } catch { }
+            PortMapper port = _portMapper;
+            try { if (_peerHost != null) _peerHost.Dispose(); } catch { }
+            try { if (_domainUpdater != null) _domainUpdater.Dispose(); } catch { }
+            try { if (_webTunnel != null) _webTunnel.Dispose(); } catch { }
+            try { if (_webDoor != null) _webDoor.Dispose(); } catch { }
+            try { if (port != null) port.Stop(true); } catch { } // the router must not keep the port open
             try { _keyApplyTimer.Dispose(); } catch { }
             try { _tailscaleTimer.Dispose(); } catch { }
             try { if (_serverCts != null) _serverCts.Cancel(); } catch { }
@@ -1958,13 +2581,23 @@ namespace TurboHost
             base.OnFormClosed(e);
         }
 
-        private string GetPinThreadSafe()
+        // The access key as it is in the box right now, for any thread: a sign-in must not wait for the window.
+        private volatile string _keyNow = "";
+        private string GetPinThreadSafe() { return _keyNow; }
+
+        private readonly Dictionary<string, DateTime> _blockedLogged = new Dictionary<string, DateTime>();
+
+        /// <summary>One line a minute per address: somebody who keeps trying must not bury everything else.</summary>
+        private void LogBlocked(string address, string message)
         {
-            if (InvokeRequired)
+            lock (_blockedLogged)
             {
-                return (string)Invoke(new Func<string>(() => _txtPin.Text.Trim()));
+                DateTime last;
+                if (_blockedLogged.TryGetValue(address, out last) && DateTime.UtcNow - last < TimeSpan.FromMinutes(1)) return;
+                if (_blockedLogged.Count > 500) _blockedLogged.Clear();
+                _blockedLogged[address] = DateTime.UtcNow;
             }
-            return _txtPin.Text.Trim();
+            Log(message);
         }
 
         private void AddBytesSent(int bytes, double currentKbps)
@@ -2015,7 +2648,7 @@ namespace TurboHost
             };
         }
 
-        private static Button CreateButton(string text, int x, int y, int w, int h, Color bg)
+        internal static Button CreateButton(string text, int x, int y, int w, int h, Color bg)
         {
             return new Button
             {

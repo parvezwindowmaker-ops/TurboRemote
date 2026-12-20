@@ -29,12 +29,12 @@ class CloudDirectoryTests
         TestKit.CloudDirectory.ResetCounts();
         bool allFound = true;
         for (int i = 0; i < 3; i++) allFound &= SmartRouteEngine.ResolveHostTicketFromCloudAsync("PC-TWO", Key, true).Result == "192.168.1.7:9876";
-        TestKit.Check("reconnect attempts reuse a lookup from the last 30 s", allFound && TestKit.CloudDirectory.Polls == 1,
+        TestKit.Check("reconnect attempts reuse a lookup from the last moment", allFound && TestKit.CloudDirectory.Polls == 1,
             TestKit.CloudDirectory.Polls + " polls for 3 lookups, found each time: " + allFound);
         SmartRouteEngine.ResolveHostTicketFromCloudAsync("PC-TWO", Key).Wait();
         TestKit.Check("a Connect click always looks afresh", TestKit.CloudDirectory.Polls == 2, TestKit.CloudDirectory.Polls + " polls");
 
-        // The reconnect path itself: two failed attempts by Host ID within 30 s poll once.
+        // The reconnect path itself: two failed attempts by Host ID within 12 s poll once.
         TestKit.CloudDirectory.ResetCounts();
         int deadPort = TestKit.FreePort();
         for (int i = 0; i < 2; i++)
@@ -42,6 +42,15 @@ class CloudDirectoryTests
             try { SmartRouteEngine.RaceFastestConnectionAsync("NO-SUCH-PC-4711", deadPort, Key, CancellationToken.None, true).Wait(); } catch { }
         }
         TestKit.Check("two reconnect attempts by Host ID poll the directory once", TestKit.CloudDirectory.Polls == 1, TestKit.CloudDirectory.Polls + " polls");
+
+        // The network drops right after the Host sent its new address. The request used to wait for ever, and with it
+        // every later one.
+        TestKit.CloudDirectory.Hang = true;
+        Stopwatch hang = Stopwatch.StartNew();
+        System.Threading.Tasks.Task<string> stuck = SmartRouteEngine.PublishHostTicketToCloudAsync("PC-TWO", Key, "192.168.1.8:9876");
+        bool gaveUp = stuck.Wait(20000);
+        TestKit.CloudDirectory.Hang = false;
+        TestKit.Check("a publish that gets no answer gives up after 10 s and says so", gaveUp && stuck.Result != null && hang.ElapsedMilliseconds < 13000, hang.ElapsedMilliseconds + " ms: " + (gaveUp ? stuck.Result : "still waiting"));
 
         return TestKit.Summary();
     }

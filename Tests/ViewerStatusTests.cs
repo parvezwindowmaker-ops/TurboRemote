@@ -25,7 +25,7 @@ class ViewerStatusTests
         {
             IntPtr wnd = IntPtr.Zero;
             TestKit.WaitUntil(() => (wnd = Uia.Window(idle)) != IntPtr.Zero, 10000);
-            TestKit.Check("viewer title shows v2026.11.24", Uia.WindowTitle(idle).Contains("v2026.11.24"), Uia.WindowTitle(idle));
+            TestKit.Check("viewer title shows the version", Uia.WindowTitle(idle).Contains("v" + TurboProtocol.AppVersion), Uia.WindowTitle(idle));
             if (tailscaleRunning)
             {
                 bool shown = TestKit.WaitUntil(() => (Uia.FindText(wnd, "●") ?? "").Contains("Tailscale: ON"), 15000);
@@ -46,8 +46,9 @@ class ViewerStatusTests
         {
             IntPtr wnd = IntPtr.Zero;
             TestKit.WaitUntil(() => (wnd = Uia.Window(failing)) != IntPtr.Zero, 10000);
-            bool hint = TestKit.WaitUntil(() => (Uia.FindText(wnd, "●") ?? "").Contains("install Tailscale on both PCs"), 20000);
+            bool hint = TestKit.WaitUntil(() => Uia.HasName(wnd, "install Tailscale on both PCs"), 20000);
             TestKit.Check("a Host ID that cannot be reached points to Tailscale", hint, Uia.FindText(wnd, "●"));
+            TestKit.Check("...in a place where it is not cut off; the status line stays short", (Uia.FindText(wnd, "●") ?? "").Length < 90, Uia.FindText(wnd, "●"));
             TestKit.Check("...and no reconnect loop starts for a first connect that failed", Uia.FindText(wnd, "✖ Stop reconnecting") == null, null);
         }
         finally
@@ -60,7 +61,7 @@ class ViewerStatusTests
         try
         {
             TestKit.WaitUntil(() => Uia.WindowTitle(host).Length > 0, 10000);
-            TestKit.Check("Host title shows v2026.11.24", Uia.WindowTitle(host).Contains("v2026.11.24"), Uia.WindowTitle(host));
+            TestKit.Check("Host title shows the version", Uia.WindowTitle(host).Contains("v" + TurboProtocol.AppVersion), Uia.WindowTitle(host));
         }
         finally
         {

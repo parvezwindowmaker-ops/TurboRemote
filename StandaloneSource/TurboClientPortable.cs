@@ -220,6 +220,10 @@ namespace TurboClient
         private Button _btnConnect;
         private ComboBox _cmbBandwidth;
         private ComboBox _cmbMonitor;
+        private ComboBox _cmbRoute;
+        // In the order of RoutePreference.
+        private static readonly string[] RouteNames = { "Auto (fastest)", "Direct only", "Tailscale only", "Tunnel only" };
+        private string _routeText = "";
         private Label _lblTelemetry;
         // Refresh, clipboard, lock and restart-as-admin: only shown while connected.
         private Control[] _sessionTools = new Control[0];
@@ -242,8 +246,8 @@ namespace TurboClient
         private ListView _lvRemoteFiles;
         private Label _lblFileStatus;
 
-        private TcpClient _tcpClient;
-        private NetworkStream _stream;
+        private TurboLink _link;
+        private Stream _stream;
         private SecurityContext _sec;
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private CancellationTokenSource _sessionCts;
@@ -252,10 +256,8 @@ namespace TurboClient
         private bool _isConnecting = false;
         private bool _remoteInputLocked = false;
 
-        private Bitmap _remoteBitmap;
-        private readonly object _bitmapLock = new object();
-        private int _remoteNativeW = 1920;
-        private int _remoteNativeH = 1080;
+        private readonly RemoteScreen _screen = new RemoteScreen();
+        private uint _picturesDrawn; // in this session; acknowledged to the Host after each one
         private int _framesThisSec = 0;
         private int _currentFps = 0;
         private long _bytesThisSec = 0;
@@ -289,6 +291,7 @@ namespace TurboClient
             public int Port;
             public string Pin;
             public string MachineName;
+            public RoutePreference Route;
         }
         private ReconnectTarget _reconnectTarget;
         private CancellationTokenSource _reconnectCts;
@@ -306,7 +309,7 @@ namespace TurboClient
         private string _ownTailscaleText = "";
         private bool _ownTailscaleRefreshing;
         private int _ticksSinceTailscaleCheck;
-        private const string TailscaleHint = "If this PC is outside the Host's network, install Tailscale on both PCs and sign in to the same account.";
+        private const string TailscaleHint = "Check the Host ID and access key, and that the Host is sharing. If the two networks block direct connections, install Tailscale on both PCs or turn on a tunnel under 'Connection options' on the Host.";
         private const int ChallengeTimeoutMs = 15000;
         private const int AuthResultTimeoutMs = 100000;
 
@@ -316,6 +319,8 @@ namespace TurboClient
         private static readonly string BaseTitle = "TurboRemote — Viewer Client  v" + TurboProtocol.AppVersion;
         // The reconnect banner last drawn: the canvas is repainted only when it changes (once a second at most).
         private string _lastBannerText;
+        // Windows reports another network (Wi-Fi back, cable plugged in): a waiting reconnect tries at once.
+        private volatile bool _networkChanged;
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
@@ -338,7 +343,11 @@ namespace TurboClient
             statsTimer.Tick += async (s, e) => await OnTelemetryTimerTickAsync();
             statsTimer.Start();
             Shown += async (s, e) => await RefreshOwnTailscaleAsync();
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+            Resize += (s, e) => { if (_lblNotice.Visible && WindowState != FormWindowState.Minimized) ShowNotice(_lblNotice.Text); };
         }
+
+        private void OnNetworkAddressChanged(object sender, EventArgs e) { _networkChanged = true; }
 
         private void InitializeUi()
         {
@@ -383,7 +392,7 @@ namespace TurboClient
             _cmbBandwidth = new ComboBox
             {
                 Location = new Point(812, 10),
-                Width = 190,
+                Width = 156,
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 BackColor = Color.FromArgb(16, 18, 26),
                 ForeColor = Color.FromArgb(255, 220, 120)
@@ -392,6 +401,23 @@ namespace TurboClient
             _cmbBandwidth.SelectedIndex = 0; // Auto
             _cmbBandwidth.SelectedIndexChanged += async (s, e) => await SendStreamConfigAsync();
             _cmbBandwidth.DropDownClosed += (s, e) => FocusSelectedTabSoon();
+
+            // Which way to connect. Auto tries them all; the others are for when one way works badly somewhere.
+            Label lblRoute = new Label { Text = "Route:", Location = new Point(982, 13), AutoSize = true };
+            _cmbRoute = new ComboBox
+            {
+                AccessibleName = "Route",
+                Location = new Point(1028, 10),
+                Width = 124,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(16, 18, 26),
+                ForeColor = Color.FromArgb(190, 225, 255)
+            };
+            _cmbRoute.Items.AddRange(RouteNames);
+            int savedRoute;
+            _cmbRoute.SelectedIndex = int.TryParse(TurboSettings.Get("viewerRoute", "0"), out savedRoute) && savedRoute >= 0 && savedRoute < RouteNames.Length ? savedRoute : 0;
+            _cmbRoute.SelectedIndexChanged += (s, e) => TurboSettings.Set("viewerRoute", _cmbRoute.SelectedIndex.ToString());
+            _cmbRoute.DropDownClosed += (s, e) => FocusSelectedTabSoon();
 
             // Second row: session tools, shown only while connected (see ShowSessionTools). They never take
             // keyboard focus, so after clicking one, typing keeps going to the remote PC.
@@ -452,7 +478,7 @@ namespace TurboClient
 
             topBar.Controls.AddRange(new Control[]
             {
-                lblHost, _txtHostIp, lblPin, _txtPin, _btnConnect, lblMode, _cmbBandwidth,
+                lblHost, _txtHostIp, lblPin, _txtPin, _btnConnect, lblMode, _cmbBandwidth, lblRoute, _cmbRoute,
                 btnRefreshFrame, btnPushClip, btnPullClip, _btnLockInput, btnElevateHost, _cmbMonitor, _lblTelemetry
             });
 
@@ -474,6 +500,7 @@ namespace TurboClient
                 Cursor = Cursors.Default
             };
             _screenCanvas.Paint += OnScreenCanvasPaint;
+            _screenCanvas.Resize += (s, e) => _screenCanvas.Invalidate();
             _screenCanvas.MouseMove += OnCanvasMouseMove;
             _screenCanvas.MouseDown += OnCanvasMouseDown;
             _screenCanvas.MouseUp += OnCanvasMouseUp;
@@ -663,6 +690,8 @@ namespace TurboClient
             Shown += async (s, e) => await ConnectToHostAsync();
         }
 
+        private RoutePreference SelectedRoute { get { return (RoutePreference)Math.Max(0, _cmbRoute.SelectedIndex); } }
+
         private async Task ToggleConnectAsync()
         {
             if (_isReconnecting)
@@ -705,14 +734,13 @@ namespace TurboClient
                 _lblTelemetry.Text = "● CONNECTING TO " + hostInput + " (Click '✖ Stop / Cancel' to abort)...";
                 _lblTelemetry.ForeColor = Color.FromArgb(110, 220, 255);
 
-                KeyValuePair<TcpClient, EndpointCandidate> winner = await SmartRouteEngine.RaceFastestConnectionAsync(hostInput, port, _txtPin.Text.Trim(), myConnectToken);
+                RoutePreference preference = SelectedRoute;
+                KeyValuePair<TurboLink, EndpointCandidate> winner = await SmartRouteEngine.RaceFastestConnectionAsync(hostInput, port, _txtPin.Text.Trim(), myConnectToken, false, preference);
+                if (myConnectToken.IsCancellationRequested) winner.Key.Close();
                 myConnectToken.ThrowIfCancellationRequested();
 
-                TcpClient client = winner.Key;
-                EndpointCandidate route = winner.Value;
-
-                await InitializeActiveSessionAsync(client, route, myConnectToken);
-                _reconnectTarget = new ReconnectTarget { HostInput = hostInput, Port = port, Pin = _txtPin.Text.Trim(), MachineName = _connectedMachine };
+                await InitializeActiveSessionAsync(winner.Key, winner.Value, myConnectToken);
+                _reconnectTarget = new ReconnectTarget { HostInput = hostInput, Port = port, Pin = _txtPin.Text.Trim(), MachineName = _connectedMachine, Route = preference };
             }
             catch (OperationCanceledException)
             {
@@ -736,14 +764,16 @@ namespace TurboClient
             }
             catch (Exception ex)
             {
-                string message = "● CONNECTION FAILED: " + ex.Message;
+                string advice = "";
                 // A Host ID that cannot be reached from here usually means "not on the Host's LAN": Tailscale fixes that.
                 if (!(ex is AuthRefusedException) && hostInput.Split(',', ';', ' ').Any(t => SmartRouteEngine.LooksLikeHostId(t.Trim().TrimStart('@'))))
                 {
-                    message += "  " + TailscaleHint;
+                    advice = TailscaleHint;
                 }
-                _lblTelemetry.Text = message;
+                if (SelectedRoute != RoutePreference.Auto) advice += "  (Route is set to '" + RouteNames[(int)SelectedRoute] + "'; '" + RouteNames[0] + "' tries every way.)";
+                _lblTelemetry.Text = "● CONNECTION FAILED: " + ex.Message;
                 _lblTelemetry.ForeColor = Color.FromArgb(255, 110, 110);
+                ShowNotice(advice.Trim());
                 ResetConnectButton();
             }
             finally
@@ -784,6 +814,19 @@ namespace TurboClient
             _lblTelemetry.Location = connected ? new Point(right + 14, 52) : new Point(14, 52);
         }
 
+        /// <summary>For the status line: how this session travels, in two or three words.</summary>
+        private static string ShortRouteName(EndpointCandidate route)
+        {
+            switch (route.Kind)
+            {
+                case RouteKind.Lan: return route.RouteLabel.StartsWith("Localhost") ? "this PC" : "local network";
+                case RouteKind.Direct: return "direct";
+                case RouteKind.Peer: return "direct (peer-to-peer)";
+                case RouteKind.Tailscale: return "Tailscale";
+                default: return "tunnel";
+            }
+        }
+
         private void ResetConnectButton()
         {
             _isConnecting = false;
@@ -797,14 +840,12 @@ namespace TurboClient
         /// (reconnects), a different PC answering is refused. Throws <see cref="AuthRefusedException"/> when the Host
         /// refuses the key; a "busy" refusal is an ordinary failure, worth retrying.
         /// </summary>
-        private async Task InitializeActiveSessionAsync(TcpClient client, EndpointCandidate winningRoute, CancellationToken connectCt, string expectedMachine = null, string pinOverride = null)
+        private async Task InitializeActiveSessionAsync(TurboLink client, EndpointCandidate winningRoute, CancellationToken connectCt, string expectedMachine = null, string pinOverride = null)
         {
-            _tcpClient = client;
-            _tcpClient.NoDelay = true;
-            NetworkHelper.EnableKeepAlive(_tcpClient.Client);
-            _tcpClient.ReceiveBufferSize = 256 * 1024;
-            _tcpClient.SendBufferSize = 256 * 1024;
-            _stream = _tcpClient.GetStream();
+            _link = client;
+            TcpTurboLink tcp = client as TcpTurboLink;
+            if (tcp != null) tcp.Tune();
+            _stream = client.Stream;
             _sessionCts = CancellationTokenSource.CreateLinkedTokenSource(connectCt);
 
             KeyValuePair<PacketType, byte[]>? challengePkt, authResp;
@@ -821,7 +862,7 @@ namespace TurboClient
                 {
                     // 1. Read 32B Cryptographic Challenge (16B Salt + 16B Nonce) from Host
                     handshake.CancelAfter(ChallengeTimeoutMs);
-                    challengePkt = await TurboProtocol.ReadPacketAsync(_stream, handshake.Token);
+                    challengePkt = await TurboProtocol.ReadPacketAsync(_stream, handshake.Token, null, TurboProtocol.MaxSignInPacket);
                     if (challengePkt == null || challengePkt.Value.Key != PacketType.AuthChallenge || challengePkt.Value.Value.Length != 32)
                     {
                         CloseAttemptSocket(client);
@@ -839,7 +880,7 @@ namespace TurboClient
 
                     // 3. Receive & Decrypt AuthResult. The Host's Internet sign-in throttle may hold it for ~90 s.
                     handshake.CancelAfter(AuthResultTimeoutMs);
-                    authResp = await TurboProtocol.ReadPacketAsync(_stream, handshake.Token);
+                    authResp = await TurboProtocol.ReadPacketAsync(_stream, handshake.Token, null, TurboProtocol.MaxSignInPacket);
                 }
                 catch (Exception ex)
                 {
@@ -897,12 +938,14 @@ namespace TurboClient
             if (parts.Length <= 3 || !int.TryParse(parts[3], out screenCount)) screenCount = 1;
 
             _connectedMachine = remoteMachine;
+            _picturesDrawn = 0;
             Interlocked.Exchange(ref _lastPacketTicks, Stopwatch.GetTimestamp());
             _isConnected = true;
             ShowSessionTools(true, screenCount);
             _btnConnect.Text = "⏹ Disconnect";
             _btnConnect.BackColor = Color.FromArgb(185, 55, 55);
-            string routeInfo = winningRoute != null ? string.Format("{0} ({1}:{2})", winningRoute.RouteLabel, winningRoute.Host, winningRoute.Port) : "Direct";
+            _routeText = winningRoute != null ? ShortRouteName(winningRoute) : "Direct";
+            string routeInfo = winningRoute != null ? string.Format("{0} ({1})", winningRoute.RouteLabel, client.RemoteEndPoint != null ? client.RemoteEndPoint.ToString() : client.RemoteText) : "Direct";
             Text = string.Format("🔒 AES-256 Connected -> {0} [{1} | Route: {2} | Host {3}]", remoteMachine, privLevel, routeInfo, hostVersion != null ? "v" + hostVersion : "older build");
             ShowConnectionNotice(remoteMachine, hostVersion);
 
@@ -915,7 +958,7 @@ namespace TurboClient
             {
                 string status = _lblTelemetry.Text;
                 Color statusColor = _lblTelemetry.ForeColor;
-                if (ReferenceEquals(_tcpClient, client)) EndSession();
+                if (ReferenceEquals(_link, client)) EndSession();
                 else CloseAttemptSocket(client);
                 _lblTelemetry.Text = status;
                 _lblTelemetry.ForeColor = statusColor;
@@ -937,7 +980,7 @@ namespace TurboClient
             }
 
             // Hand this session's stream/keys/token to its loop, so it can never pick up a later session's.
-            NetworkStream activeStream = _stream;
+            Stream activeStream = _stream;
             SecurityContext activeSec = _sec;
             CancellationToken activeToken = _sessionCts.Token;
             Task.Run(() => ReceivePacketsLoopAsync(activeStream, activeSec, activeToken));
@@ -955,10 +998,10 @@ namespace TurboClient
         /// Closes a failed or abandoned attempt's own connection. While the shared session fields still belong to
         /// it, they are cleared too; once a later Connect owns them, only the attempt's socket is closed.
         /// </summary>
-        private void CloseAttemptSocket(TcpClient attempt)
+        private void CloseAttemptSocket(TurboLink attempt)
         {
             if (attempt == null) return;
-            if (ReferenceEquals(_tcpClient, attempt))
+            if (ReferenceEquals(_link, attempt))
             {
                 if (!_isConnected) CloseSessionSocket();
                 return;
@@ -970,11 +1013,11 @@ namespace TurboClient
         private void CloseSessionSocket()
         {
             try { if (_sessionCts != null) _sessionCts.Cancel(); } catch { }
-            NetworkStream oldStream = _stream;
-            TcpClient oldClient = _tcpClient;
+            Stream oldStream = _stream;
+            TurboLink oldClient = _link;
             SecurityContext oldSec = _sec;
             _stream = null;
-            _tcpClient = null;
+            _link = null;
             _sec = null;
             try { if (oldStream != null) oldStream.Dispose(); } catch { }
             try { if (oldClient != null) oldClient.Close(); } catch { }
@@ -1006,11 +1049,11 @@ namespace TurboClient
             try { if (_connectCts != null) _connectCts.Cancel(); } catch { }
             try { if (_sessionCts != null) _sessionCts.Cancel(); } catch { }
 
-            NetworkStream oldStream = _stream;
-            TcpClient oldClient = _tcpClient;
+            Stream oldStream = _stream;
+            TurboLink oldClient = _link;
             SecurityContext oldSec = _sec;
             _stream = null;
-            _tcpClient = null;
+            _link = null;
             _sec = null;
 
             try { if (oldStream != null) oldStream.Dispose(); } catch { }
@@ -1055,7 +1098,7 @@ namespace TurboClient
             _lblTelemetry.Text = "● DISCONNECTED" + (_ownTailscaleText.Length > 0 ? " | " + _ownTailscaleText : "");
         }
 
-        private async Task ReceivePacketsLoopAsync(NetworkStream sessionStream, SecurityContext sessionSec, CancellationToken ct)
+        private async Task ReceivePacketsLoopAsync(Stream sessionStream, SecurityContext sessionSec, CancellationToken ct)
         {
             SessionEndReason endReason = SessionEndReason.NetworkError;
             // Any bytes arriving keep the dead-link check happy, not only whole packets (slow links, big frames).
@@ -1080,6 +1123,9 @@ namespace TurboClient
                     {
                         case PacketType.ScreenFrame:
                             ProcessIncomingScreenFrame(payload);
+                            _picturesDrawn++;
+                            // The Host sends the next ones at the pace of these answers (older Hosts ignore them).
+                            Task acknowledge = SendPacketSafeAsync(PacketType.FrameAck, BitConverter.GetBytes(_picturesDrawn));
                             break;
                         case PacketType.ShellOutput:
                             string output = Encoding.UTF8.GetString(TurboProtocol.DecompressFast(payload));
@@ -1113,6 +1159,9 @@ namespace TurboClient
                                 try { if (!string.IsNullOrEmpty(clipText)) Clipboard.SetText(clipText); } catch { }
                             }));
                             break;
+                        case PacketType.Ping: // the Host measures the link to choose the picture size
+                            Task answer = SendPacketSafeAsync(PacketType.Pong, payload);
+                            break;
                         case PacketType.Pong:
                             if (payload.Length >= 8)
                             {
@@ -1137,7 +1186,7 @@ namespace TurboClient
         }
 
         /// <summary>UI thread. The current session ended without the user asking: reconnect if that makes sense.</summary>
-        private void OnSessionLost(NetworkStream sessionStream, SessionEndReason reason)
+        private void OnSessionLost(Stream sessionStream, SessionEndReason reason)
         {
             if (!_isConnected || (sessionStream != null && !ReferenceEquals(_stream, sessionStream))) return;
             ReconnectTarget target = _reconnectTarget;
@@ -1180,25 +1229,30 @@ namespace TurboClient
             // at the typed address, and an unresolvable name must not hide it.
             bool nameOnlyNext = false;
             AuthRefusedException firstRefusal = null;
+            Stopwatch lastAttempt = new Stopwatch();
 
             for (int attempt = 1; !ct.IsCancellationRequested; attempt++)
             {
                 _reconnectAttempt = attempt;
                 string dial = nameOnlyNext ? target.MachineName : fullDial;
                 nameOnlyNext = false;
-                TcpClient attemptClient = null;
+                TurboLink attemptClient = null;
                 try
                 {
-                    for (int left = ReconnectSchedule.DelayBeforeAttemptMs(attempt); left > 0; left -= 250)
+                    // An attempt that itself took long (a name that does not resolve) counts towards the pause.
+                    int pause = Math.Max(1000, ReconnectSchedule.DelayBeforeAttemptMs(attempt) - (int)Math.Min(5000, lastAttempt.ElapsedMilliseconds));
+                    _networkChanged = false;
+                    for (int left = pause; left > 0 && !_networkChanged; left -= 250)
                     {
                         _reconnectNextInSec = (left + 999) / 1000;
                         ShowReconnectStatus();
                         await Task.Delay(Math.Min(250, left), ct);
                     }
+                    lastAttempt.Restart();
                     _reconnectNextInSec = 0;
                     ShowReconnectStatus();
 
-                    KeyValuePair<TcpClient, EndpointCandidate> winner = await SmartRouteEngine.RaceFastestConnectionAsync(dial, target.Port, target.Pin, ct, true);
+                    KeyValuePair<TurboLink, EndpointCandidate> winner = await SmartRouteEngine.RaceFastestConnectionAsync(dial, target.Port, target.Pin, ct, true, target.Route);
                     attemptClient = winner.Key;
                     await InitializeActiveSessionAsync(winner.Key, winner.Value, ct, target.MachineName, target.Pin);
 
@@ -1291,31 +1345,16 @@ namespace TurboClient
 
         private void ProcessIncomingScreenFrame(byte[] payload)
         {
-            int sw, sh, tiles;
-            lock (_bitmapLock)
-            {
-                DeltaScreenEncoder.ApplyDeltaFrame(payload, ref _remoteBitmap,
-                    out _remoteNativeW, out _remoteNativeH, out sw, out sh, out tiles);
-            }
+            Rectangle changed = _screen.Apply(payload);
             Interlocked.Increment(ref _framesThisSec);
-            _screenCanvas.Invalidate();
+            if (changed.Width > 0) _screenCanvas.Invalidate(changed);
         }
 
         private void OnScreenCanvasPaint(object sender, PaintEventArgs e)
         {
-            e.Graphics.InterpolationMode = InterpolationMode.Bilinear;
-            e.Graphics.CompositingQuality = CompositingQuality.HighSpeed;
-
             Rectangle area = new Rectangle(0, 0, _screenCanvas.Width, _screenCanvas.Height);
-            bool drewFrame = false;
-            lock (_bitmapLock)
-            {
-                if (_remoteBitmap != null)
-                {
-                    e.Graphics.DrawImage(_remoteBitmap, area);
-                    drewFrame = true;
-                }
-            }
+            _screen.SetView(area.Width, area.Height); // does nothing unless the window's size changed
+            bool drewFrame = _screen.Paint(e.Graphics, e.ClipRectangle);
 
             if (_isReconnecting)
             {
@@ -1367,8 +1406,26 @@ namespace TurboClient
             GetNormalizedCanvasCoords(e.X, e.Y, out nx, out ny);
             _lastMouseNx = nx;
             _lastMouseNy = ny;
-            await SendMousePacketAsync(MouseActionType.Move, nx, ny, 0);
+            // While the link is stuck, positions would pile up and later replay one after the other: keep only the last.
+            if (_moveBeingSent) { _moveWaiting = true; return; }
+            _moveBeingSent = true;
+            try
+            {
+                await SendMousePacketAsync(MouseActionType.Move, nx, ny, 0);
+                while (_moveWaiting && _isConnected)
+                {
+                    _moveWaiting = false;
+                    await SendMousePacketAsync(MouseActionType.Move, _lastMouseNx, _lastMouseNy, 0);
+                }
+            }
+            finally
+            {
+                _moveBeingSent = false;
+                _moveWaiting = false;
+            }
         }
+
+        private bool _moveBeingSent, _moveWaiting;
 
         private async void OnCanvasMouseDown(object sender, MouseEventArgs e)
         {
@@ -1518,8 +1575,19 @@ namespace TurboClient
                          "(v" + TurboProtocol.AppVersion + ") to " + remoteMachine + " and restart the Host there.";
             }
 
-            _lblNotice.Text = notice ?? "";
-            _lblNotice.Visible = notice != null;
+            ShowNotice(notice ?? "");
+        }
+
+        /// <summary>The bar under the toolbar, as high as its text needs at this window width; "" hides it.</summary>
+        private void ShowNotice(string text)
+        {
+            _lblNotice.Text = text;
+            if (text.Length > 0)
+            {
+                int width = Math.Max(200, ClientSize.Width - _lblNotice.Padding.Horizontal);
+                _lblNotice.Height = TextRenderer.MeasureText(text, _lblNotice.Font, new Size(width, 0), TextFormatFlags.WordBreak).Height + 14;
+            }
+            _lblNotice.Visible = text.Length > 0;
         }
 
         /// <summary>After switching tabs (or using a toolbar list), give the keyboard to that tab's main input.</summary>
@@ -1541,6 +1609,7 @@ namespace TurboClient
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
             if (_isReconnecting) StopReconnecting(null);
             if (_keyboardHook != null)
             {
@@ -1581,7 +1650,7 @@ namespace TurboClient
             cfg[0] = QualityProfiles[quality];
             cfg[1] = (byte)Math.Max(0, _cmbMonitor.SelectedIndex);
             cfg[2] = 0; // colour (grayscale was removed from the UI)
-            cfg[3] = 0;
+            cfg[3] = 1; // this viewer acknowledges pictures
             cfg[4] = 0;
             await SendPacketSafeAsync(PacketType.ConfigUpdate, cfg);
         }
@@ -1774,7 +1843,7 @@ namespace TurboClient
                 }
                 else
                 {
-                    _lblTelemetry.Text = string.Format("● LIVE · {0} fps · {1:F1} KB/s · {2} ms", _currentFps, _currentKbps, _lastPingRttMs);
+                    _lblTelemetry.Text = string.Format("● LIVE · {0} fps · {1:F1} KB/s · {2} ms · {3}", _currentFps, _currentKbps, _lastPingRttMs, _routeText);
                     _lblTelemetry.ForeColor = _currentKbps < 80
                         ? Color.FromArgb(110, 255, 165)
                         : Color.FromArgb(110, 215, 255);

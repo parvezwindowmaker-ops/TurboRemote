@@ -42,7 +42,9 @@ namespace TurboCore
         SystemAction = 16,
         Ping = 17,
         Pong = 18,
-        ForceFullFrame = 19
+        ForceFullFrame = 19,
+        FrameAck = 20           // viewer -> Host: a picture has been drawn (see FramePacer)
+        // 21 is AuthResult
     }
 
     public enum BandwidthProfile : byte
@@ -113,148 +115,6 @@ namespace TurboCore
         }
     }
 
-    public class SecurityContext : IDisposable
-    {
-        public readonly byte[] EncKey;
-        public readonly byte[] MacKey;
-        private long _sendSeq = 0;
-        private long _recvSeq = 0;
-
-        private readonly Aes _aes;
-        private readonly RandomNumberGenerator _rng;
-
-        public SecurityContext(string secretPinOrPassword, byte[] salt16, byte[] challenge16)
-        {
-            byte[] combinedSalt = new byte[salt16.Length + challenge16.Length];
-            Buffer.BlockCopy(salt16, 0, combinedSalt, 0, salt16.Length);
-            Buffer.BlockCopy(challenge16, 0, combinedSalt, salt16.Length, challenge16.Length);
-
-            using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(secretPinOrPassword.Trim(), combinedSalt, 15000, HashAlgorithmName.SHA256))
-            {
-                EncKey = kdf.GetBytes(32);
-                MacKey = kdf.GetBytes(32);
-            }
-
-            _aes = Aes.Create();
-            _aes.KeySize = 256;
-            _aes.Key = EncKey;
-            _aes.Mode = CipherMode.CBC;
-            _aes.Padding = PaddingMode.PKCS7;
-            _rng = RandomNumberGenerator.Create();
-        }
-
-        public byte[] ComputeHandshakeProof(byte[] challenge16, string roleTag)
-        {
-            using (HMACSHA256 hmac = new HMACSHA256(MacKey))
-            {
-                byte[] tagBytes = Encoding.UTF8.GetBytes(roleTag);
-                byte[] buf = new byte[challenge16.Length + tagBytes.Length];
-                Buffer.BlockCopy(challenge16, 0, buf, 0, challenge16.Length);
-                Buffer.BlockCopy(tagBytes, 0, buf, challenge16.Length, tagBytes.Length);
-                return hmac.ComputeHash(buf);
-            }
-        }
-
-        public byte[] EncryptAndAuthenticate(PacketType type, byte[] plainPayload)
-        {
-            if (plainPayload == null) plainPayload = new byte[0];
-            long seq = Interlocked.Increment(ref _sendSeq);
-
-            byte[] iv = new byte[16];
-            lock (_rng)
-            {
-                _rng.GetBytes(iv);
-            }
-
-            byte[] cipherBytes;
-            lock (_aes)
-            {
-                using (ICryptoTransform enc = _aes.CreateEncryptor(EncKey, iv))
-                {
-                    cipherBytes = enc.TransformFinalBlock(plainPayload, 0, plainPayload.Length);
-                }
-            }
-
-            // Envelope: [8B Sequence][16B IV][32B HMAC-SHA256][CipherBytes]
-            byte[] seqBytes = BitConverter.GetBytes(seq);
-            byte[] mac;
-            using (HMACSHA256 hmac = new HMACSHA256(MacKey))
-            {
-                hmac.TransformBlock( new byte[] { (byte)type }, 0, 1, null, 0);
-                hmac.TransformBlock(seqBytes, 0, 8, null, 0);
-                hmac.TransformBlock(iv, 0, 16, null, 0);
-                hmac.TransformFinalBlock(cipherBytes, 0, cipherBytes.Length);
-                mac = hmac.Hash;
-            }
-
-            byte[] envelope = new byte[8 + 16 + 32 + cipherBytes.Length];
-            Buffer.BlockCopy(seqBytes, 0, envelope, 0, 8);
-            Buffer.BlockCopy(iv, 0, envelope, 8, 16);
-            Buffer.BlockCopy(mac, 0, envelope, 24, 32);
-            Buffer.BlockCopy(cipherBytes, 0, envelope, 56, cipherBytes.Length);
-            return envelope;
-        }
-
-        public byte[] VerifyAndDecrypt(PacketType type, byte[] envelope)
-        {
-            if (envelope == null || envelope.Length < 56)
-            {
-                throw new CryptographicException("Encrypted packet truncated or malformed.");
-            }
-
-            long seq = BitConverter.ToInt64(envelope, 0);
-            long expectedMin = Interlocked.Read(ref _recvSeq);
-            if (seq <= expectedMin)
-            {
-                throw new CryptographicException("Replay attack detected: duplicate or out-of-order sequence number.");
-            }
-
-            byte[] seqBytes = new byte[8];
-            byte[] iv = new byte[16];
-            byte[] receivedMac = new byte[32];
-            int cipherLen = envelope.Length - 56;
-            byte[] cipherBytes = new byte[cipherLen];
-
-            Buffer.BlockCopy(envelope, 0, seqBytes, 0, 8);
-            Buffer.BlockCopy(envelope, 8, iv, 0, 16);
-            Buffer.BlockCopy(envelope, 24, receivedMac, 0, 32);
-            Buffer.BlockCopy(envelope, 56, cipherBytes, 0, cipherLen);
-
-            byte[] computedMac;
-            using (HMACSHA256 hmac = new HMACSHA256(MacKey))
-            {
-                hmac.TransformBlock(new byte[] { (byte)type }, 0, 1, null, 0);
-                hmac.TransformBlock(seqBytes, 0, 8, null, 0);
-                hmac.TransformBlock(iv, 0, 16, null, 0);
-                hmac.TransformFinalBlock(cipherBytes, 0, cipherBytes.Length);
-                computedMac = hmac.Hash;
-            }
-
-            if (!TurboProtocol.ConstantTimeEquals(receivedMac, computedMac))
-            {
-                throw new CryptographicException("HMAC-SHA256 integrity verification failed (tampered packet).");
-            }
-
-            Interlocked.Exchange(ref _recvSeq, seq);
-
-            lock (_aes)
-            {
-                using (ICryptoTransform dec = _aes.CreateDecryptor(EncKey, iv))
-                {
-                    return dec.TransformFinalBlock(cipherBytes, 0, cipherBytes.Length);
-                }
-            }
-        }
-
-        public void Dispose()
-        {
-            if (_aes != null) _aes.Dispose();
-            if (_rng != null) _rng.Dispose();
-            if (EncKey != null) Array.Clear(EncKey, 0, EncKey.Length);
-            if (MacKey != null) Array.Clear(MacKey, 0, MacKey.Length);
-        }
-    }
-
     /// <summary>
     /// Per-IP lockout (5 wrong keys, then 5 minutes) for peers whose address identifies them: LAN, Tailscale
     /// and direct WAN. Loopback peers all share one address and go through <see cref="SharedAddressThrottle"/>.
@@ -265,7 +125,11 @@ namespace TurboCore
         {
             public int Failures;
             public DateTime LockoutUntilUtc;
+            public DateTime LastFailureUtc;
         }
+
+        /// <summary>An attacker with many addresses must not fill the memory: old records go once there are many.</summary>
+        private const int ManyRecords = 2000;
 
         private static readonly ConcurrentDictionary<string, AttemptRecord> _records = new ConcurrentDictionary<string, AttemptRecord>();
 
@@ -289,9 +153,16 @@ namespace TurboCore
 
         public static int RecordFailedAttempt(string ip)
         {
-            AttemptRecord rec = _records.GetOrAdd(ip, _ => new AttemptRecord());
+            if (_records.Count > ManyRecords)
+            {
+                DateTime old = DateTime.UtcNow.AddMinutes(-10);
+                AttemptRecord removed;
+                foreach (KeyValuePair<string, AttemptRecord> r in _records) if (r.Value.LastFailureUtc < old) _records.TryRemove(r.Key, out removed);
+            }
+            AttemptRecord rec = _records.GetOrAdd(ip, _ => new AttemptRecord { LastFailureUtc = DateTime.UtcNow });
             lock (rec)
             {
+                rec.LastFailureUtc = DateTime.UtcNow;
                 // A previous 5-minute lockout has expired: start a fresh window of 5 attempts instead of
                 // re-locking the IP on its very next mistake ("Attempt 6/5").
                 if (rec.Failures >= 5 && DateTime.UtcNow >= rec.LockoutUntilUtc)
@@ -315,37 +186,39 @@ namespace TurboCore
     }
 
     /// <summary>
-    /// Sign-in throttle for peers that connect from a loopback address. Every Internet client arrives through
-    /// the pinggy tunnel, whose ssh.exe forwards to 127.0.0.1, so they all share that address. The per-IP
-    /// lockout let anyone on the Internet lock every Internet user out with 5 wrong keys, and did nothing
-    /// against a single attacker. This throttle never locks anyone out. It checks one key at a time and, while
-    /// wrong keys keep coming, spaces the checks out (1, 2, 4, 8, 16, then 30 s), so everyone on the Internet
-    /// together gets at most one guess per 30 s. A right key is still accepted at its turn and clears the
-    /// slowdown, and 10 minutes without a wrong key clear it too.
+    /// Checks one key at a time and, while wrong keys keep coming, spaces the checks out (1, 2, 4, 8, 16, then 30 s).
+    /// It never locks anyone out: a right key is still accepted at its turn and clears the slowdown, and 10 minutes
+    /// without a wrong key clear it too.
     /// </summary>
-    public static class SharedAddressThrottle
+    public sealed class GuessThrottle
     {
-        public const int FreeFailures = 2;
         public const int MaxDelaySeconds = 30;
         /// <summary>Connections waiting for a key check at once; more are turned away as "busy".</summary>
         public const int MaxWaiting = 16;
         private static readonly TimeSpan QuietReset = TimeSpan.FromMinutes(10);
         private static readonly TimeSpan MaxTurnWait = TimeSpan.FromSeconds(60);
 
-        private static readonly SemaphoreSlim _turnGate = new SemaphoreSlim(1, 1);
-        private static readonly object _sync = new object();
-        private static int _waiting;
-        private static int _failureStreak;
-        private static DateTime _lastFailureUtc = DateTime.MinValue;
-        private static DateTime _nextCheckUtc = DateTime.MinValue;
+        private readonly int _freeFailures;
+        private readonly SemaphoreSlim _turnGate = new SemaphoreSlim(1, 1);
+        private readonly object _sync = new object();
+        private int _waiting;
+        private int _failureStreak;
+        private DateTime _lastFailureUtc = DateTime.MinValue;
+        private DateTime _nextCheckUtc = DateTime.MinValue;
+
+        /// <param name="freeFailures">Wrong keys in a row that slow nothing down (people mistype).</param>
+        public GuessThrottle(int freeFailures) { _freeFailures = freeFailures; }
 
         /// <summary>One connection's turn to have its key checked. Dispose it as soon as the check is done.</summary>
         public sealed class Turn : IDisposable
         {
+            private readonly GuessThrottle _owner;
             private bool? _keyWasRight;
             private int _disposed;
 
-            internal Turn() { }
+            private readonly bool _holdsGate;
+
+            internal Turn(GuessThrottle owner, bool holdsGate) { _owner = owner; _holdsGate = holdsGate; }
 
             public void RecordResult(bool keyWasRight)
             {
@@ -354,25 +227,20 @@ namespace TurboCore
 
             public void Dispose()
             {
-                if (Interlocked.Exchange(ref _disposed, 1) == 0) EndTurn(_keyWasRight);
+                if (Interlocked.Exchange(ref _disposed, 1) == 0) _owner.EndTurn(_keyWasRight, _holdsGate);
             }
         }
 
-        public static bool IsSharedAddress(IPAddress address)
-        {
-            return address != null && IPAddress.IsLoopback(address);
-        }
-
         /// <summary>Pause before the next key check after this many wrong keys in a row.</summary>
-        public static TimeSpan DelayAfterFailures(int failures)
+        public TimeSpan DelayAfterFailures(int failures)
         {
-            if (failures <= FreeFailures) return TimeSpan.Zero;
-            int doublings = failures - FreeFailures - 1;
+            if (failures <= _freeFailures) return TimeSpan.Zero;
+            int doublings = failures - _freeFailures - 1;
             if (doublings >= 5) return TimeSpan.FromSeconds(MaxDelaySeconds);
             return TimeSpan.FromSeconds(Math.Min(MaxDelaySeconds, 1 << doublings));
         }
 
-        public static int FailureStreak
+        public int FailureStreak
         {
             get { lock (_sync) { ForgetIfQuiet(); return _failureStreak; } }
         }
@@ -381,7 +249,7 @@ namespace TurboCore
         /// Waits until this connection may have its key checked. Returns null, without checking anything, when
         /// the Host is busy: more than <see cref="MaxWaiting"/> connections are waiting, or no turn came in 60 s.
         /// </summary>
-        public static async Task<Turn> WaitForTurnAsync(CancellationToken ct)
+        public async Task<Turn> WaitForTurnAsync(CancellationToken ct)
         {
             if (Interlocked.Increment(ref _waiting) > MaxWaiting)
             {
@@ -401,8 +269,10 @@ namespace TurboCore
                     ForgetIfQuiet();
                     pause = _nextCheckUtc - DateTime.UtcNow;
                 }
+                // Never longer than the longest pause: the PC's clock may have been set back meanwhile.
+                if (pause > TimeSpan.FromSeconds(MaxDelaySeconds)) pause = TimeSpan.FromSeconds(MaxDelaySeconds);
                 if (pause > TimeSpan.Zero) await Task.Delay(pause, ct);
-                return new Turn();
+                return new Turn(this, true);
             }
             catch
             {
@@ -416,7 +286,10 @@ namespace TurboCore
             }
         }
 
-        private static void EndTurn(bool? keyWasRight)
+        /// <summary>While there is no slowdown nobody has to queue, but the result still counts.</summary>
+        public Turn CountOnly() { return new Turn(this, false); }
+
+        private void EndTurn(bool? keyWasRight, bool holdsGate)
         {
             lock (_sync)
             {
@@ -433,10 +306,10 @@ namespace TurboCore
                     _nextCheckUtc = _lastFailureUtc + DelayAfterFailures(_failureStreak);
                 }
             }
-            _turnGate.Release();
+            if (holdsGate) _turnGate.Release();
         }
 
-        private static void ForgetIfQuiet()
+        private void ForgetIfQuiet()
         {
             if (_failureStreak > 0 && DateTime.UtcNow - _lastFailureUtc > QuietReset)
             {
@@ -444,6 +317,37 @@ namespace TurboCore
                 _nextCheckUtc = DateTime.MinValue;
             }
         }
+    }
+
+    /// <summary>
+    /// Sign-in throttle for peers that connect from a loopback address. Every tunnel client arrives through a program
+    /// on this PC that forwards to 127.0.0.1, so they all share that address. The per-IP lockout let anyone on the
+    /// Internet lock every Internet user out with 5 wrong keys, and did nothing against a single attacker. This way
+    /// everyone on the tunnels together gets at most one guess per 30 s.
+    /// </summary>
+    public static class SharedAddressThrottle
+    {
+        public const int FreeFailures = 2;
+        private static readonly GuessThrottle _tunnels = new GuessThrottle(FreeFailures);
+
+        public static bool IsSharedAddress(IPAddress address)
+        {
+            return address != null && IPAddress.IsLoopback(address);
+        }
+
+        public static TimeSpan DelayAfterFailures(int failures) { return _tunnels.DelayAfterFailures(failures); }
+        public static int FailureStreak { get { return _tunnels.FailureStreak; } }
+        public static Task<GuessThrottle.Turn> WaitForTurnAsync(CancellationToken ct) { return _tunnels.WaitForTurnAsync(ct); }
+    }
+
+    /// <summary>
+    /// The same for direct connections from public addresses, on top of the per-address lockout: one customer can have
+    /// thousands of IPv6 networks, and a botnet thousands of addresses, each with its own 5 guesses.
+    /// </summary>
+    public static class PublicAddressThrottle
+    {
+        public const int FreeFailures = 10;
+        public static readonly GuessThrottle Guesses = new GuessThrottle(FreeFailures);
     }
 
     /// <summary>
@@ -558,23 +462,29 @@ namespace TurboCore
         /// Shown in both windows and sent by the Host after sign-in, so a viewer can tell when the other PC runs an
         /// older TurboRemote. Builds before this one did not report a version. Bump it with every release.
         /// </summary>
-        public const string AppVersion = "2026.11.24";
+        public const string AppVersion = "2026.12.20";
 
         private static readonly byte[] MagicHeader = new byte[] { 0x54, 0x52, 0x42, 0x4F }; // 'TRBO'
 
+        /// <summary>
+        /// "K9X4-M7P2-QW3E": 60 random bits. With direct connections a stranger on the way can record a sign-in, and the
+        /// earlier 8 characters could be found from such a recording by trying them all on a few graphics cards.
+        /// </summary>
         public static string GenerateStrongAccessKey()
         {
-            const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-            byte[] rand = new byte[8];
+            const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 of them: every byte value is equally likely
+            byte[] rand = new byte[12];
             using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
             {
                 rng.GetBytes(rand);
             }
-            char[] outChars = new char[9];
-            for (int i = 0; i < 4; i++) outChars[i] = chars[rand[i] % chars.Length];
-            outChars[4] = '-';
-            for (int i = 4; i < 8; i++) outChars[i + 1] = chars[rand[i] % chars.Length];
-            return new string(outChars);
+            StringBuilder key = new StringBuilder();
+            for (int i = 0; i < rand.Length; i++)
+            {
+                if (i > 0 && i % 4 == 0) key.Append('-');
+                key.Append(chars[rand[i] % chars.Length]);
+            }
+            return key.ToString();
         }
 
         public static bool ConstantTimeEquals(byte[] a, byte[] b)
@@ -625,14 +535,17 @@ namespace TurboCore
                 // last one. Encrypting before taking the lock let concurrent senders (screen frames, pongs,
                 // shell output, key/mouse input) reach the wire out of order, and the receiver then dropped
                 // the whole session as a "replay attack".
-                byte[] wirePayload = (sec != null) ? sec.EncryptAndAuthenticate(type, payload) : payload;
-
                 // Header and payload in one write, so a small input packet is one TCP segment, not two.
-                byte[] frame = new byte[9 + wirePayload.Length];
+                byte[] frame;
+                if (sec != null) frame = sec.EncryptPacket(type, payload, 9);
+                else
+                {
+                    frame = new byte[9 + payload.Length];
+                    Buffer.BlockCopy(payload, 0, frame, 9, payload.Length);
+                }
                 Buffer.BlockCopy(MagicHeader, 0, frame, 0, 4);
                 frame[4] = (byte)type;
-                Buffer.BlockCopy(BitConverter.GetBytes(wirePayload.Length), 0, frame, 5, 4);
-                Buffer.BlockCopy(wirePayload, 0, frame, 9, wirePayload.Length);
+                Buffer.BlockCopy(BitConverter.GetBytes(frame.Length - 9), 0, frame, 5, 4);
 
                 await stream.WriteAsync(frame, 0, frame.Length, ct);
                 await stream.FlushAsync(ct);
@@ -643,7 +556,13 @@ namespace TurboCore
             }
         }
 
-        public static async Task<KeyValuePair<PacketType, byte[]>?> ReadPacketAsync(Stream stream, CancellationToken ct, SecurityContext sec = null)
+        /// <summary>
+        /// The largest packet taken from a peer that has not signed in. The memory for a packet is set aside as soon as
+        /// its header claims a size: strangers could otherwise make this PC reserve 64 MB per connection with 9 bytes.
+        /// </summary>
+        public const int MaxSignInPacket = 4096;
+
+        public static async Task<KeyValuePair<PacketType, byte[]>?> ReadPacketAsync(Stream stream, CancellationToken ct, SecurityContext sec = null, int maxLength = 64 * 1024 * 1024)
         {
             byte[] header = new byte[9];
             int read = await ReadExactAsync(stream, header, 0, 9, ct);
@@ -657,7 +576,7 @@ namespace TurboCore
 
             PacketType type = (PacketType)header[4];
             int length = BitConverter.ToInt32(header, 5);
-            if (length < 0 || length > 64 * 1024 * 1024)
+            if (length < 0 || length > maxLength)
             {
                 throw new InvalidDataException("Invalid packet length: " + length);
             }
@@ -678,389 +597,11 @@ namespace TurboCore
             int total = 0;
             while (total < count)
             {
-                int n = await stream.ReadAsync(buffer, offset + total, count - total, ct);
+                int n = await stream.ReadAsync(buffer, offset + total, count - total, ct).ConfigureAwait(false);
                 if (n <= 0) break;
                 total += n;
             }
             return total;
-        }
-    }
-
-    public struct TilePatch
-    {
-        public ushort GridX;
-        public ushort GridY;
-        public ushort Width;
-        public ushort Height;
-        public byte[] JpegBytes;
-    }
-
-    public class DeltaScreenEncoder : IDisposable
-    {
-        public const int GridCols = 8;
-        public const int GridRows = 8;
-
-        private readonly ulong[,] _prevTileHashes = new ulong[GridCols, GridRows];
-        private int _lastScaledWidth = 0;
-        private int _lastScaledHeight = 0;
-        private bool _lastGrayscale = false;
-        private int _lastMonitorIndex = -1;
-        private int _frameCounter = 0;
-
-        private readonly ImageCodecInfo _jpegEncoder;
-        private readonly EncoderParameters _encoderParams;
-        private long _currentQuality = -1;
-
-        private Bitmap _rawCaptureBmp;
-        private Graphics _rawCaptureGfx;
-        private Bitmap _scaledBmp;
-        private Graphics _scaledGfx;
-
-        public DeltaScreenEncoder()
-        {
-            foreach (ImageCodecInfo codec in ImageCodecInfo.GetImageEncoders())
-            {
-                if (codec.FormatID == ImageFormat.Jpeg.Guid)
-                {
-                    _jpegEncoder = codec;
-                    break;
-                }
-            }
-            _encoderParams = new EncoderParameters(1);
-        }
-
-        public void ForceFullKeyFrame()
-        {
-            _lastScaledWidth = 0;
-            _lastScaledHeight = 0;
-        }
-
-        private void EnsureQuality(long quality)
-        {
-            if (quality < 10L) quality = 10L;
-            if (quality > 95L) quality = 95L;
-            if (_currentQuality != quality)
-            {
-                _currentQuality = quality;
-                _encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
-            }
-        }
-
-        private void EnsureBuffers(int nativeW, int nativeH, int scaledW, int scaledH)
-        {
-            if (_rawCaptureBmp == null || _rawCaptureBmp.Width != nativeW || _rawCaptureBmp.Height != nativeH)
-            {
-                if (_rawCaptureGfx != null) _rawCaptureGfx.Dispose();
-                if (_rawCaptureBmp != null) _rawCaptureBmp.Dispose();
-                _rawCaptureBmp = new Bitmap(nativeW, nativeH, PixelFormat.Format32bppRgb);
-                _rawCaptureGfx = Graphics.FromImage(_rawCaptureBmp);
-            }
-
-            if (_scaledBmp == null || _scaledBmp.Width != scaledW || _scaledBmp.Height != scaledH)
-            {
-                if (_scaledGfx != null) _scaledGfx.Dispose();
-                if (_scaledBmp != null) _scaledBmp.Dispose();
-                _scaledBmp = new Bitmap(scaledW, scaledH, PixelFormat.Format24bppRgb);
-                _scaledGfx = Graphics.FromImage(_scaledBmp);
-                _scaledGfx.InterpolationMode = InterpolationMode.Bilinear;
-                _scaledGfx.CompositingQuality = CompositingQuality.HighSpeed;
-                _scaledGfx.SmoothingMode = SmoothingMode.None;
-            }
-        }
-
-        [DllImport("gdi32.dll")]
-        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetDC(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-
-        private const int DESKTOPHORZRES = 118;
-        private const int DESKTOPVERTRES = 117;
-
-        /// <summary>
-        /// Monitor bounds in this process's (DPI-virtualized) coordinate space. TurboRemote is DPI-unaware,
-        /// so these are logical coordinates on a scaled display - the space SetCursorPos works in.
-        /// </summary>
-        public static Rectangle GetLogicalMonitorBounds(int monitorIndex)
-        {
-            System.Windows.Forms.Screen[] screens = System.Windows.Forms.Screen.AllScreens;
-            if (screens.Length == 0) return new Rectangle(0, 0, 1920, 1080);
-
-            int monIdx = monitorIndex;
-            if (monIdx < 0) monIdx = 0;
-            if (monIdx >= screens.Length) monIdx = screens.Length - 1;
-            return screens[monIdx].Bounds;
-        }
-
-        /// <summary>
-        /// Monitor bounds in physical pixels - the space screen capture (BitBlt) works in.
-        /// </summary>
-        public static Rectangle GetPhysicalMonitorBounds(int monitorIndex)
-        {
-            Rectangle logical = GetLogicalMonitorBounds(monitorIndex);
-
-            try
-            {
-                IntPtr hdc = GetDC(IntPtr.Zero);
-                if (hdc != IntPtr.Zero)
-                {
-                    int physW = GetDeviceCaps(hdc, DESKTOPHORZRES);
-                    int physH = GetDeviceCaps(hdc, DESKTOPVERTRES);
-                    ReleaseDC(IntPtr.Zero, hdc);
-                    // DESKTOPHORZRES/VERTRES describe the PRIMARY monitor, so compare against the primary
-                    // screen (Screen.AllScreens[0] is not guaranteed to be the primary one).
-                    Rectangle primary = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-                    if (physW > 0 && physH > 0 && primary.Width > 0 && primary.Height > 0)
-                    {
-                        float scaleX = (float)physW / (float)primary.Width;
-                        float scaleY = (float)physH / (float)primary.Height;
-                        if (scaleX > 1.01f || scaleY > 1.01f)
-                        {
-                            return new Rectangle(
-                                (int)Math.Round(logical.X * scaleX),
-                                (int)Math.Round(logical.Y * scaleY),
-                                (int)Math.Round(logical.Width * scaleX),
-                                (int)Math.Round(logical.Height * scaleY));
-                        }
-                    }
-                }
-            }
-            catch { }
-
-            return logical;
-        }
-
-        public unsafe byte[] CaptureAndEncodeDelta(StreamConfig config, out int changedTilesCount, out int nativeWidth, out int nativeHeight)
-        {
-            changedTilesCount = 0;
-            System.Windows.Forms.Screen[] screens = System.Windows.Forms.Screen.AllScreens;
-            if (screens.Length == 0)
-            {
-                nativeWidth = 1280;
-                nativeHeight = 720;
-                return new byte[0];
-            }
-
-            int monIdx = config.MonitorIndex;
-            if (monIdx < 0) monIdx = 0;
-            if (monIdx >= screens.Length) monIdx = screens.Length - 1;
-
-            Rectangle bounds = GetPhysicalMonitorBounds(monIdx);
-            nativeWidth = bounds.Width;
-            nativeHeight = bounds.Height;
-
-            int scaledW = Math.Max(320, ((int)(nativeWidth * config.Scale)) & ~7);
-            int scaledH = Math.Max(240, ((int)(nativeHeight * config.Scale)) & ~7);
-
-            bool forceFull = (_lastScaledWidth != scaledW ||
-                              _lastScaledHeight != scaledH ||
-                              _lastGrayscale != config.Grayscale ||
-                              _lastMonitorIndex != monIdx ||
-                              (_frameCounter % 180 == 0));
-
-            _lastScaledWidth = scaledW;
-            _lastScaledHeight = scaledH;
-            _lastGrayscale = config.Grayscale;
-            _lastMonitorIndex = monIdx;
-            _frameCounter++;
-
-            EnsureQuality(config.JpegQuality);
-            EnsureBuffers(nativeWidth, nativeHeight, scaledW, scaledH);
-
-            _rawCaptureGfx.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-            _scaledGfx.DrawImage(_rawCaptureBmp, 0, 0, scaledW, scaledH);
-
-            int tileW = scaledW / GridCols;
-            int tileH = scaledH / GridRows;
-
-            BitmapData bmpData = _scaledBmp.LockBits(new Rectangle(0, 0, scaledW, scaledH), ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
-            ulong[,] newHashes = new ulong[GridCols, GridRows];
-            bool[,] isDirty = new bool[GridCols, GridRows];
-            List<TilePatch> dirtyPatches = new List<TilePatch>(GridCols * GridRows);
-
-            try
-            {
-                byte* basePtr = (byte*)bmpData.Scan0;
-                int stride = bmpData.Stride;
-
-                if (config.Grayscale || config.LowBitPosterize)
-                {
-                    byte mask = config.LowBitPosterize ? (byte)0xE0 : (byte)0xF8;
-                    for (int y = 0; y < scaledH; y++)
-                    {
-                        byte* row = basePtr + (y * stride);
-                        for (int x = 0; x < scaledW * 3; x += 3)
-                        {
-                            if (config.Grayscale)
-                            {
-                                byte lum = (byte)(((row[x + 2] * 77) + (row[x + 1] * 150) + (row[x] * 29)) >> 8);
-                                lum &= mask;
-                                row[x] = lum;
-                                row[x + 1] = lum;
-                                row[x + 2] = lum;
-                            }
-                            else
-                            {
-                                row[x] &= mask;
-                                row[x + 1] &= mask;
-                                row[x + 2] &= mask;
-                            }
-                        }
-                    }
-                }
-
-                for (int gy = 0; gy < GridRows; gy++)
-                {
-                    int startY = gy * tileH;
-                    int h = (gy == GridRows - 1) ? (scaledH - startY) : tileH;
-
-                    for (int gx = 0; gx < GridCols; gx++)
-                    {
-                        int startX = gx * tileW;
-                        int w = (gx == GridCols - 1) ? (scaledW - startX) : tileW;
-
-                        ulong hash = HashTile(basePtr, stride, startX, startY, w, h);
-
-                        newHashes[gx, gy] = hash;
-                        if (forceFull || _prevTileHashes[gx, gy] != hash)
-                        {
-                            isDirty[gx, gy] = true;
-                            byte* tilePtr = basePtr + (startY * stride) + (startX * 3);
-                            using (Bitmap zeroCopyTile = new Bitmap(w, h, stride, PixelFormat.Format24bppRgb, (IntPtr)tilePtr))
-                            using (MemoryStream tileMs = new MemoryStream(4096))
-                            {
-                                zeroCopyTile.Save(tileMs, _jpegEncoder, _encoderParams);
-                                dirtyPatches.Add(new TilePatch
-                                {
-                                    GridX = (ushort)startX,
-                                    GridY = (ushort)startY,
-                                    Width = (ushort)w,
-                                    Height = (ushort)h,
-                                    JpegBytes = tileMs.ToArray()
-                                });
-                            }
-                            _prevTileHashes[gx, gy] = hash;
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                _scaledBmp.UnlockBits(bmpData);
-            }
-
-            changedTilesCount = dirtyPatches.Count;
-            if (changedTilesCount == 0)
-            {
-                return new byte[0];
-            }
-
-            using (MemoryStream packetMs = new MemoryStream(16384))
-            using (BinaryWriter bw = new BinaryWriter(packetMs))
-            {
-                bw.Write((ushort)nativeWidth);
-                bw.Write((ushort)nativeHeight);
-                bw.Write((ushort)scaledW);
-                bw.Write((ushort)scaledH);
-                bw.Write((byte)(forceFull ? 1 : 0));
-                bw.Write((ushort)dirtyPatches.Count);
-
-                foreach (TilePatch patch in dirtyPatches)
-                {
-                    bw.Write(patch.GridX);
-                    bw.Write(patch.GridY);
-                    bw.Write(patch.Width);
-                    bw.Write(patch.Height);
-                    bw.Write(patch.JpegBytes.Length);
-                    bw.Write(patch.JpegBytes);
-                }
-
-                bw.Flush();
-                return TurboProtocol.CompressFast(packetMs.ToArray());
-            }
-        }
-
-        /// <summary>
-        /// FNV-style hash over EVERY byte of a 24bpp tile, read 8 bytes at a time. The previous version only
-        /// sampled every other row and every other pixel with the low 3 bits masked off, so 1-pixel changes
-        /// (text caret, thin glyphs like "l" or ".", focus rectangles, subtle hover colours) never marked the
-        /// tile dirty and only showed up at the next periodic keyframe, seconds later.
-        /// </summary>
-        private static unsafe ulong HashTile(byte* basePtr, int stride, int startX, int startY, int w, int h)
-        {
-            ulong hash = 14695981039346656037UL;
-            int rowBytes = w * 3;
-            int wordCount = rowBytes >> 3;
-            int tailStart = wordCount << 3;
-            for (int y = startY; y < startY + h; y++)
-            {
-                byte* row = basePtr + (y * stride) + (startX * 3);
-                ulong* words = (ulong*)row;
-                for (int i = 0; i < wordCount; i++)
-                {
-                    hash ^= words[i];
-                    hash *= 1099511628211UL;
-                }
-                for (int i = tailStart; i < rowBytes; i++)
-                {
-                    hash ^= row[i];
-                    hash *= 1099511628211UL;
-                }
-            }
-            return hash;
-        }
-
-        public static void ApplyDeltaFrame(byte[] compressedPayload, ref Bitmap canvasBitmap, out int nativeWidth, out int nativeHeight, out int scaledWidth, out int scaledHeight, out int updatedTiles)
-        {
-            byte[] raw = TurboProtocol.DecompressFast(compressedPayload);
-            using (MemoryStream ms = new MemoryStream(raw))
-            using (BinaryReader br = new BinaryReader(ms))
-            {
-                nativeWidth = br.ReadUInt16();
-                nativeHeight = br.ReadUInt16();
-                scaledWidth = br.ReadUInt16();
-                scaledHeight = br.ReadUInt16();
-                byte isKeyFrame = br.ReadByte();
-                updatedTiles = br.ReadUInt16();
-
-                if (canvasBitmap == null || canvasBitmap.Width != scaledWidth || canvasBitmap.Height != scaledHeight)
-                {
-                    if (canvasBitmap != null) canvasBitmap.Dispose();
-                    canvasBitmap = new Bitmap(scaledWidth, scaledHeight, PixelFormat.Format24bppRgb);
-                }
-
-                using (Graphics g = Graphics.FromImage(canvasBitmap))
-                {
-                    g.CompositingMode = CompositingMode.SourceCopy;
-                    for (int i = 0; i < updatedTiles; i++)
-                    {
-                        int x = br.ReadUInt16();
-                        int y = br.ReadUInt16();
-                        int w = br.ReadUInt16();
-                        int h = br.ReadUInt16();
-                        int len = br.ReadInt32();
-                        byte[] jpeg = br.ReadBytes(len);
-
-                        using (MemoryStream tileStream = new MemoryStream(jpeg))
-                        using (Image tileImg = Image.FromStream(tileStream))
-                        {
-                            g.DrawImage(tileImg, x, y, w, h);
-                        }
-                    }
-                }
-            }
-        }
-
-        public void Dispose()
-        {
-            if (_encoderParams != null) _encoderParams.Dispose();
-            if (_rawCaptureGfx != null) _rawCaptureGfx.Dispose();
-            if (_rawCaptureBmp != null) _rawCaptureBmp.Dispose();
-            if (_scaledGfx != null) _scaledGfx.Dispose();
-            if (_scaledBmp != null) _scaledBmp.Dispose();
         }
     }
 
@@ -1181,7 +722,7 @@ namespace TurboCore
         /// <summary>
         /// True when Windows draws UAC (admin) prompts on the SECURE DESKTOP - the Windows default. The secure
         /// desktop is a separate Winlogon-owned desktop that dims the screen. GDI screen capture
-        /// (<see cref="DeltaScreenEncoder"/> uses CopyFromScreen/BitBlt) only sees the desktop its thread is on,
+        /// (<see cref="FrameEncoder"/> uses CopyFromScreen/BitBlt) only sees the desktop its thread is on,
         /// and injected mouse/keyboard only reach that same interactive desktop - NEITHER can touch the secure
         /// desktop. So when a UAC prompt appears there, a remote viewer just sees a frozen/dimmed screen with no
         /// dialog and clicking does nothing. Turning this off makes UAC prompts appear on the normal interactive
@@ -1332,7 +873,7 @@ namespace TurboCore
                 // TurboRemote runs DPI-unaware, so SetCursorPos takes LOGICAL (DPI-virtualized) coordinates even
                 // though frames are captured in physical pixels. Using the physical bounds here put every click
                 // 1.25x / 1.5x too far right and down on a scaled display (and pinned it to the screen edge).
-                Rectangle bounds = DeltaScreenEncoder.GetLogicalMonitorBounds(monitorIndex);
+                Rectangle bounds = Displays.LogicalBounds(monitorIndex);
 
                 if (float.IsNaN(normX) || normX < 0f) normX = 0f;
                 if (normX > 1f) normX = 1f;
@@ -1498,11 +1039,23 @@ namespace TurboCore
         }
     }
 
+    /// <summary>Ways to reach the Host, best first. The race prefers an earlier one when several answer.</summary>
+    public enum RouteKind { Lan, Direct, Peer, Tailscale, Relay }
+
+    /// <summary>The viewer's "Route" list.</summary>
+    public enum RoutePreference { Auto, Direct, Tailscale, Relay }
+
     public class EndpointCandidate
     {
+        /// <summary>Name, address, or a whole "wss://..." address.</summary>
         public string Host;
         public int Port;
-        public string RouteLabel; // "LAN", "P2P/Tailscale", "WAN/Internet"
+        public string RouteLabel;
+        public RouteKind Kind;
+        /// <summary>Opens this route; null means a TCP connection to Host:Port.</summary>
+        public Func<CancellationToken, Task<TurboLink>> Dialer;
+        /// <summary>Time allowed for this attempt; 0 for the usual.</summary>
+        public int WindowMs;
     }
 
     public static class SmartRouteEngine
@@ -1531,10 +1084,7 @@ namespace TurboCore
             {
                 // A third of a second each time: a reconnect loop needs the same answer every few seconds.
                 byte[] salt = Encoding.UTF8.GetBytes("TURBOREMOTE_CLOUD_DIRECTORY_V2::" + id);
-                using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(pin.Trim(), salt, CloudKdfIterations, HashAlgorithmName.SHA256))
-                {
-                    block = kdf.GetBytes(32);
-                }
+                block = NativeCrypto.Pbkdf2Sha256(pin.Trim(), salt, CloudKdfIterations, 32);
                 lock (_derivedDirectories)
                 {
                     if (_derivedDirectories.Count >= 64) _derivedDirectories.Clear();
@@ -1548,12 +1098,12 @@ namespace TurboCore
 
         private static readonly Dictionary<string, byte[]> _derivedDirectories = new Dictionary<string, byte[]>();
 
-        // What each topic's last lookup found (or null), and when. Reconnect attempts reuse it for 30 s: ntfy.sh
-        // limits each public IP per day, and an office's Hosts and viewers may share one.
+        // What each topic's last lookup found (or null), and when. Reconnect attempts reuse it for a moment: ntfy.sh
+        // limits the requests of each public IP, and an office's Hosts and viewers may share one.
         private sealed class RecentLookup { public string Ticket; public long AtMs; }
         private static readonly Dictionary<string, RecentLookup> _recentLookups = new Dictionary<string, RecentLookup>();
         private static readonly Stopwatch _lookupClock = Stopwatch.StartNew();
-        private const int LookupReuseMs = 30000;
+        private const int LookupReuseMs = 12000;
 
         private static string ToHex(byte[] bytes, int offset, int count)
         {
@@ -1562,15 +1112,40 @@ namespace TurboCore
             return hex.ToString();
         }
 
+        // The note keys depend only on the secret, so they are derived once and not for every line of the directory.
+        private static readonly Dictionary<string, byte[]> _noteKeys = new Dictionary<string, byte[]>();
+
+        private static SecurityContext NoteContext(string ticketSecret)
+        {
+            byte[] keys;
+            lock (_noteKeys) _noteKeys.TryGetValue(ticketSecret, out keys);
+            if (keys == null)
+            {
+                keys = SecurityContext.DeriveKeys(ticketSecret, Encoding.UTF8.GetBytes("TRBO_CLOUD_SALT!"), Encoding.UTF8.GetBytes("TRBO_CLOUD_CHAL!"));
+                lock (_noteKeys)
+                {
+                    if (_noteKeys.Count >= 64) _noteKeys.Clear();
+                    _noteKeys[ticketSecret] = keys;
+                }
+            }
+            return new SecurityContext(keys, true);
+        }
+
+        /// <summary>A note for the cloud directory. <paramref name="kind"/> keeps one sort of note from passing as another.</summary>
+        internal static string SealForCloud(PacketType kind, string plain, string ticketSecret)
+        {
+            using (SecurityContext sec = NoteContext(ticketSecret)) return Convert.ToBase64String(sec.EncryptAndAuthenticate(kind, Encoding.UTF8.GetBytes(plain)));
+        }
+
+        /// <summary>Throws when the note was not sealed with this secret.</summary>
+        internal static string OpenFromCloud(PacketType kind, string sealedNote, string ticketSecret)
+        {
+            using (SecurityContext sec = NoteContext(ticketSecret)) return Encoding.UTF8.GetString(sec.VerifyAndDecrypt(kind, Convert.FromBase64String(sealedNote)));
+        }
+
         public static string EncryptTicketForCloud(string plainTicket, string ticketSecret)
         {
-            byte[] salt = Encoding.UTF8.GetBytes("TRBO_CLOUD_SALT!");
-            byte[] chal = Encoding.UTF8.GetBytes("TRBO_CLOUD_CHAL!");
-            using (SecurityContext sec = new SecurityContext(ticketSecret, salt, chal))
-            {
-                byte[] enc = sec.EncryptAndAuthenticate(PacketType.AuthChallenge, Encoding.UTF8.GetBytes(plainTicket));
-                return TicketPrefix + Convert.ToBase64String(enc);
-            }
+            return TicketPrefix + SealForCloud(PacketType.AuthChallenge, plainTicket, ticketSecret);
         }
 
         public static string DecryptTicketFromCloud(string line, string ticketSecret)
@@ -1580,61 +1155,44 @@ namespace TurboCore
             string b64 = line.Substring(idx + TicketPrefix.Length).Trim();
             int quoteIdx = b64.IndexOf('"');
             if (quoteIdx > 0) b64 = b64.Substring(0, quoteIdx);
-
-            byte[] env = Convert.FromBase64String(b64);
-            byte[] salt = Encoding.UTF8.GetBytes("TRBO_CLOUD_SALT!");
-            byte[] chal = Encoding.UTF8.GetBytes("TRBO_CLOUD_CHAL!");
-            using (SecurityContext sec = new SecurityContext(ticketSecret, salt, chal))
-            {
-                byte[] plain = sec.VerifyAndDecrypt(PacketType.AuthChallenge, env);
-                return Encoding.UTF8.GetString(plain);
-            }
+            return OpenFromCloud(PacketType.AuthChallenge, b64, ticketSecret);
         }
 
-        /// <summary>Returns null on success, otherwise why the publish failed.</summary>
-        public static async Task<string> PublishHostTicketToCloudAsync(string roomCode, string pin, string ticket)
+        /// <summary>Returns null on success, otherwise why the publish failed. Never takes longer than its time limits.</summary>
+        public static Task<string> PublishHostTicketToCloudAsync(string roomCode, string pin, string ticket)
         {
-            try
+            return Task.Run(() =>
             {
-                // Callers already refuse weak keys; this is the last line before the endpoints leave the PC.
-                string weakness = AccessKeyStore.WhyTooWeakForInternet(pin);
-                if (weakness != null) return "the access key is too weak to publish (" + weakness + ")";
-
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-                string url, ticketSecret;
-                DeriveCloudDirectory(roomCode, pin, out url, out ticketSecret);
-                string encryptedPayload = EncryptTicketForCloud(ticket, ticketSecret);
-
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-                req.Method = "POST";
-                req.Timeout = 10000;
-                byte[] data = Encoding.UTF8.GetBytes(encryptedPayload);
-                req.ContentLength = data.Length;
-                using (Stream s = await req.GetRequestStreamAsync())
+                try
                 {
-                    await s.WriteAsync(data, 0, data.Length);
-                }
-                using (WebResponse resp = await req.GetResponseAsync())
-                {
+                    // Callers already refuse weak keys; this is the last line before the endpoints leave the PC.
+                    string weakness = AccessKeyStore.WhyTooWeakForInternet(pin);
+                    if (weakness != null) return "the access key is too weak to publish (" + weakness + ")";
+
+                    string url, ticketSecret;
+                    DeriveCloudDirectory(roomCode, pin, out url, out ticketSecret);
+                    // The blocking calls on purpose: .NET Framework's asynchronous ones ignore the time limits, and a
+                    // network that drops in the middle of the request would leave it waiting for ever.
+                    Http.Send("POST", url, EncryptTicketForCloud(ticket, ticketSecret), null, null, 10000);
                     return null;
                 }
-            }
-            catch (WebException wex)
-            {
-                HttpWebResponse httpResp = wex.Response as HttpWebResponse;
-                if (httpResp != null && (int)httpResp.StatusCode == 429)
-                    return "ntfy.sh daily message limit reached for this public IP (HTTP 429)";
-                return wex.Message;
-            }
-            catch (Exception ex)
-            {
-                return ex.Message;
-            }
+                catch (WebException wex)
+                {
+                    HttpWebResponse httpResp = wex.Response as HttpWebResponse;
+                    if (httpResp != null && (int)httpResp.StatusCode == 429)
+                        return "ntfy.sh daily message limit reached for this public IP (HTTP 429)";
+                    return Http.Explain(wex);
+                }
+                catch (Exception ex)
+                {
+                    return ex.Message;
+                }
+            });
         }
 
         /// <summary>
         /// The Host's latest ticket from the cloud directory, or null. With <paramref name="reuseRecent"/> (reconnect
-        /// attempts) a lookup of the same Host from the last 30 s is reused instead of polling again.
+        /// attempts) a lookup of the same Host from the last 12 s is reused instead of polling again.
         /// </summary>
         public static Task<string> ResolveHostTicketFromCloudAsync(string roomCode, string pin, bool reuseRecent = false)
         {
@@ -1665,11 +1223,23 @@ namespace TurboCore
             });
         }
 
+        /// <summary>
+        /// For a Connect click. ntfy.sh shows a new note only after a second or two, so a Host that has just started (or
+        /// has just moved to another network) is looked for a second time.
+        /// </summary>
+        private static async Task<string> LookUpPatientlyAsync(string id, string pin)
+        {
+            string ticket = await ResolveHostTicketFromCloudAsync(id, pin).ConfigureAwait(false);
+            if (ticket != null || AccessKeyStore.WhyTooWeakForInternet(pin) != null) return ticket;
+            await Task.Delay(1800).ConfigureAwait(false);
+            return await ResolveHostTicketFromCloudAsync(id, pin).ConfigureAwait(false);
+        }
+
         private static string PollTicket(string topicUrl, string ticketSecret)
         {
             try
             {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
                 string url = topicUrl + "/raw?poll=1&since=12h";
 
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
@@ -1724,13 +1294,19 @@ namespace TurboCore
             return rawIps;
         }
 
-        public static string BuildSmartConnectTicket(int tcpPort, string publicTunnelHostPort = "")
+        /// <summary>
+        /// Everything a viewer can try, best first: this PC's own addresses, then <paramref name="more"/> (an opened
+        /// router port, "p2p://..." addresses), then tunnels. Older viewers skip what they do not understand.
+        /// </summary>
+        public static string BuildSmartConnectTicket(int tcpPort, string publicTunnelHostPort = "", IEnumerable<string> more = null)
         {
             List<string> endpoints = new List<string>();
             foreach (string ip in GetRawHostIps())
             {
-                endpoints.Add(ip + ":" + tcpPort);
+                if (!ip.StartsWith("169.254.")) endpoints.Add(ip + ":" + tcpPort);
             }
+            foreach (IPAddress v6 in LocalAddresses.PublicIPv6()) endpoints.Add("[" + v6 + "]:" + tcpPort);
+            if (more != null) endpoints.AddRange(more.Where(m => !string.IsNullOrWhiteSpace(m)).Select(m => m.Trim()));
             if (!string.IsNullOrWhiteSpace(publicTunnelHostPort))
             {
                 endpoints.Add(publicTunnelHostPort.Trim());
@@ -1739,7 +1315,7 @@ namespace TurboCore
             {
                 endpoints.Add("127.0.0.1:" + tcpPort);
             }
-            return string.Join(",", endpoints);
+            return string.Join(",", endpoints.Distinct());
         }
 
         private const int SIO_UDP_CONNRESET = unchecked((int)0x9800000C);
@@ -1795,44 +1371,74 @@ namespace TurboCore
             }, ct);
         }
 
-        public static async Task<List<EndpointCandidate>> DiscoverLanHostsAsync(int timeoutMs = 450)
+        /// <summary>
+        /// Asks every network this PC is on (not only Windows' first choice, which with a VPN is often the VPN).
+        /// <paramref name="onFound"/> gets each Host the moment it answers, usually within a few milliseconds.
+        /// </summary>
+        public static async Task<List<EndpointCandidate>> DiscoverLanHostsAsync(int timeoutMs = 450, Action<EndpointCandidate> onFound = null)
         {
             List<EndpointCandidate> found = new List<EndpointCandidate>();
+            List<UdpClient> sockets = new List<UdpClient>();
             try
             {
-                using (UdpClient udp = new UdpClient())
+                byte[] probe = Encoding.UTF8.GetBytes("TRBO_DISCOVER");
+                List<Task> readers = new List<Task>();
+                List<IPAddress> from = LocalAddresses.PrivateIPv4();
+                from.Add(IPAddress.Any);
+                foreach (IPAddress local in from)
                 {
-                    udp.EnableBroadcast = true;
-                    byte[] probe = Encoding.UTF8.GetBytes("TRBO_DISCOVER");
-                    await udp.SendAsync(probe, probe.Length, new IPEndPoint(IPAddress.Broadcast, DiscoveryUdpPort));
-
-                    Stopwatch sw = Stopwatch.StartNew();
-                    while (sw.ElapsedMilliseconds < timeoutMs)
+                    UdpClient udp = null;
+                    try
                     {
-                        Task<UdpReceiveResult> recvTask = udp.ReceiveAsync();
-                        Task done = await Task.WhenAny(recvTask, Task.Delay(Math.Max(50, timeoutMs - (int)sw.ElapsedMilliseconds)));
-                        if (done != recvTask) break;
-
-                        string text = Encoding.UTF8.GetString(recvTask.Result.Buffer);
-                        if (text.StartsWith("TRBO_HOST|"))
-                        {
-                            string[] parts = text.Split('|');
-                            int port;
-                            // One malformed reply must not abort discovery of the other hosts.
-                            if (parts.Length < 3 || !int.TryParse(parts[2], out port)) port = 9876;
-                            string ip = recvTask.Result.RemoteEndPoint.Address.ToString();
-                            found.Add(new EndpointCandidate
-                            {
-                                Host = ip,
-                                Port = port,
-                                RouteLabel = "Auto-Discovered Local LAN (" + parts[1] + ")"
-                            });
-                        }
+                        udp = new UdpClient(new IPEndPoint(local, 0)) { EnableBroadcast = true };
+                        sockets.Add(udp);
+                        udp.Client.IOControl(SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
+                        // A Host on this very PC, also without any network.
+                        if (local.Equals(IPAddress.Any)) udp.Send(probe, probe.Length, new IPEndPoint(IPAddress.Loopback, DiscoveryUdpPort));
+                        udp.Send(probe, probe.Length, new IPEndPoint(IPAddress.Broadcast, DiscoveryUdpPort));
                     }
+                    catch (SocketException) { }
+                    if (udp != null) readers.Add(ReadBeaconsAsync(udp, found, onFound));
                 }
+                await Task.WhenAny(Task.WhenAll(readers), Task.Delay(timeoutMs)).ConfigureAwait(false);
             }
             catch { }
-            return found;
+            finally
+            {
+                foreach (UdpClient u in sockets) { try { u.Close(); } catch { } }
+            }
+            lock (found) return new List<EndpointCandidate>(found);
+        }
+
+        private static async Task ReadBeaconsAsync(UdpClient udp, List<EndpointCandidate> found, Action<EndpointCandidate> onFound)
+        {
+            try
+            {
+                while (true)
+                {
+                    UdpReceiveResult answer = await udp.ReceiveAsync().ConfigureAwait(false);
+                    string text = Encoding.UTF8.GetString(answer.Buffer);
+                    if (!text.StartsWith("TRBO_HOST|")) continue;
+                    string[] parts = text.Split('|');
+                    int port;
+                    // One malformed reply must not abort discovery of the other hosts.
+                    if (parts.Length < 3 || !int.TryParse(parts[2], out port) || port < 1 || port > 65535) port = 9876;
+                    EndpointCandidate c = new EndpointCandidate
+                    {
+                        Host = answer.RemoteEndPoint.Address.ToString(),
+                        Port = port,
+                        Kind = RouteKind.Lan,
+                        RouteLabel = "Auto-Discovered Local LAN (" + parts[1] + ")"
+                    };
+                    lock (found)
+                    {
+                        if (found.Any(f => f.Host == c.Host && f.Port == c.Port)) continue;
+                        found.Add(c);
+                    }
+                    if (onFound != null) onFound(c);
+                }
+            }
+            catch { } // closed when the time is up
         }
 
         public static List<EndpointCandidate> ParseCandidates(string hostInput, int defaultPort)
@@ -1843,39 +1449,109 @@ namespace TurboCore
             string[] tokens = hostInput.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string rawToken in tokens)
             {
-                string clean = rawToken.Trim().Replace("tcp://", "").Replace("http://", "");
+                string clean = rawToken.Trim();
                 if (clean.Equals("AUTO", StringComparison.OrdinalIgnoreCase)) continue;
+                if (clean.StartsWith(PeerDialer.Scheme, StringComparison.OrdinalIgnoreCase)) continue; // see ParsePeerEndPoints
+
+                string web = WebSocketAddress(clean);
+                if (web != null)
+                {
+                    list.Add(WebCandidate(web));
+                    continue;
+                }
+                clean = clean.Replace("tcp://", "").Replace("http://", "").TrimEnd('/');
 
                 string host = clean;
                 int port = defaultPort;
                 int colonIdx = clean.LastIndexOf(':');
-                if (colonIdx > 0 && colonIdx < clean.Length - 1)
+                IPAddress literal;
+                if (clean.Count(c => c == ':') > 1 && !clean.StartsWith("[") && IPAddress.TryParse(clean, out literal))
+                {
+                    host = literal.ToString(); // an IPv6 address typed without brackets has no port
+                }
+                else if (colonIdx > 0 && colonIdx < clean.Length - 1)
                 {
                     int parsedPort;
-                    if (int.TryParse(clean.Substring(colonIdx + 1), out parsedPort))
+                    if (int.TryParse(clean.Substring(colonIdx + 1), out parsedPort) && parsedPort > 0 && parsedPort < 65536)
                     {
                         host = clean.Substring(0, colonIdx);
                         port = parsedPort;
                     }
                 }
+                if (host.StartsWith("[") && host.EndsWith("]")) host = host.Substring(1, host.Length - 2);
+                if (host.Length == 0) continue;
 
-                string label = ClassifyRoute(host);
-                list.Add(new EndpointCandidate { Host = host, Port = port, RouteLabel = label });
+                list.Add(new EndpointCandidate { Host = host, Port = port, RouteLabel = ClassifyRoute(host), Kind = KindOf(host) });
             }
             return list;
         }
 
-        private static string ClassifyRoute(string host)
+        /// <summary>The "p2p://address:port" entries of a Host's ticket.</summary>
+        public static List<IPEndPoint> ParsePeerEndPoints(string ticket)
         {
-            if (host == "127.0.0.1" || host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-                return "Localhost Loopback";
-            if (host.StartsWith("192.168.") || host.StartsWith("10.") || host.StartsWith("172."))
-                return "Direct Local LAN";
-            if (TailscaleInfo.IsTailscaleAddress(host))
-                return "Tailscale (permanent)";
-            if (host.StartsWith("100."))
-                return "Direct P2P Tailscale/WireGuard WAN";
-            return "Public Internet / WAN Tunnel";
+            List<IPEndPoint> list = new List<IPEndPoint>();
+            foreach (string token in (ticket ?? "").Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!token.StartsWith(PeerDialer.Scheme, StringComparison.OrdinalIgnoreCase)) continue;
+                IPEndPoint ep = NetAddress.ParseEndPoint(token.Substring(PeerDialer.Scheme.Length));
+                if (ep != null && !list.Contains(ep) && list.Count < 8) list.Add(ep);
+            }
+            return list;
+        }
+
+        /// <summary>"wss://..." for addresses that are reached as a web socket; null for all others.</summary>
+        private static string WebSocketAddress(string token)
+        {
+            string t = token.ToLowerInvariant();
+            if (t.StartsWith("wss://") || t.StartsWith("ws://")) return token;
+            if (t.StartsWith("https://")) return "wss://" + token.Substring(8);
+            string bare = t.StartsWith("http://") ? t.Substring(7) : t;
+            return bare.TrimEnd('/').EndsWith(".trycloudflare.com") ? "wss://" + bare : null;
+        }
+
+        private static EndpointCandidate WebCandidate(string address)
+        {
+            return new EndpointCandidate
+            {
+                Host = address.TrimEnd('/'),
+                Port = address.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ? 80 : 443,
+                Kind = RouteKind.Relay,
+                RouteLabel = "Web tunnel (domain)",
+                Dialer = ct => WebSocketClientLink.ConnectAsync(address, ct),
+                WindowMs = 10000
+            };
+        }
+
+        public static string ClassifyRoute(string host)
+        {
+            switch (KindOf(host))
+            {
+                case RouteKind.Relay: return "Public tunnel";
+                case RouteKind.Tailscale: return "Tailscale (permanent)";
+                case RouteKind.Lan:
+                    IPAddress ip;
+                    bool loopback = host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || (IPAddress.TryParse(host, out ip) && IPAddress.IsLoopback(ip));
+                    return loopback ? "Localhost Loopback" : "Direct Local LAN";
+                default: return "Direct Internet";
+            }
+        }
+
+        /// <summary>The route an address stands for. A bare name counts as LAN until it is connected (see DialAsync).</summary>
+        public static RouteKind KindOf(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return RouteKind.Lan;
+            if (IsPublicTunnelHost(host) || (host.StartsWith("ws", StringComparison.OrdinalIgnoreCase) && host.Contains("://"))) return RouteKind.Relay;
+            if (host.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase)) return RouteKind.Tailscale;
+            IPAddress ip;
+            if (!IPAddress.TryParse(host, out ip)) return host.IndexOf('.') > 0 ? RouteKind.Direct : RouteKind.Lan;
+            ip = NetAddress.Normalize(ip);
+            if (IPAddress.IsLoopback(ip) || NetAddress.IsPrivate(ip))
+            {
+                // Tailscale's own IPv6 range, fd7a:115c:a1e0::/48, lies within the private one.
+                byte[] b = ip.GetAddressBytes();
+                return b.Length == 16 && b[0] == 0xFD && b[1] == 0x7A && b[2] == 0x11 && b[3] == 0x5C && b[4] == 0xA1 && b[5] == 0xE0 ? RouteKind.Tailscale : RouteKind.Lan;
+            }
+            return NetAddress.IsSharedRange(ip) ? RouteKind.Tailscale : RouteKind.Direct;
         }
 
         /// <summary>The free pinggy tunnel: reachable from anywhere, but cut and given a new address every hour.</summary>
@@ -1886,15 +1562,112 @@ namespace TurboCore
             return h.EndsWith(".pinggy.link") || h.EndsWith(".pinggy-free.link") || h.EndsWith(".pinggy.io");
         }
 
-        private static async Task<TcpClient> DialTcpAsync(EndpointCandidate c, CancellationToken token)
+        public static bool IsAllowed(RouteKind kind, RoutePreference preference)
         {
-            TcpClient tcp = new TcpClient();
+            switch (preference)
+            {
+                case RoutePreference.Direct: return kind == RouteKind.Lan || kind == RouteKind.Direct || kind == RouteKind.Peer;
+                case RoutePreference.Tailscale: return kind == RouteKind.Tailscale;
+                case RoutePreference.Relay: return kind == RouteKind.Relay;
+                default: return true;
+            }
+        }
+
+        private static async Task<TurboLink> DialAsync(EndpointCandidate c, RoutePreference preference, CancellationToken token)
+        {
+            if (c.Dialer != null) return await c.Dialer(token).ConfigureAwait(false);
+            IPAddress literal;
+            TcpTurboLink link = new TcpTurboLink(await DialTcpAsync(c.Host, c.Port, preference, token).ConfigureAwait(false));
+            IPAddress reached = link.RemoteEndPoint != null ? link.RemoteEndPoint.Address : null;
+            if (reached != null && !IPAddress.TryParse(c.Host, out literal) && !IsPublicTunnelHost(c.Host))
+            {
+                // A name (Host ID, MagicDNS name, domain) says nothing about the route: go by the address it reached.
+                c.Kind = KindOf(reached.ToString());
+                c.RouteLabel = ClassifyRoute(reached.ToString());
+            }
+            return link;
+        }
+
+        /// <summary>
+        /// Connects to whichever address of <paramref name="host"/> answers first. A domain can have an IPv6 and an
+        /// IPv4 address of which only one works from here; the next one starts 150 ms after the last, not after its
+        /// time limit.
+        /// </summary>
+        private static async Task<TcpClient> DialTcpAsync(string host, int port, RoutePreference preference, CancellationToken token)
+        {
+            List<IPAddress> addresses = new List<IPAddress>();
+            IPAddress literal;
+            if (IPAddress.TryParse(host, out literal)) addresses.Add(literal);
+            else
+            {
+                Task<IPAddress[]> dns = Dns.GetHostAddressesAsync(host);
+                if (await Task.WhenAny(dns, Task.Delay(Timeout.Infinite, token)).ConfigureAwait(false) != dns)
+                {
+                    Task ignored = dns.ContinueWith(t => { Exception seen = t.Exception; }, TaskScheduler.Default);
+                    throw new OperationCanceledException(token);
+                }
+                IPAddress[] all = await dns.ConfigureAwait(false); // a SocketException here means: no such name
+                // A Host ID often has a LAN and a Tailscale address: keep to the route the user chose.
+                IPAddress[] usable = all.Where(a => IPAddress.IsLoopback(a) || IsAllowed(KindOf(a.ToString()), preference)).ToArray();
+                if (usable.Length == 0 && all.Length > 0)
+                    throw new IOException(host + " can only be reached over this route: " + ClassifyRoute(all[0].ToString()) + ". Set 'Route' to Auto to use it.");
+                all = usable;
+                // Alternating, IPv6 first: never two dead ones of a kind in front of a working one.
+                Queue<IPAddress> v6 = new Queue<IPAddress>(all.Where(a => a.AddressFamily == AddressFamily.InterNetworkV6 && Socket.OSSupportsIPv6));
+                Queue<IPAddress> v4 = new Queue<IPAddress>(all.Where(a => a.AddressFamily == AddressFamily.InterNetwork));
+                while ((v6.Count > 0 || v4.Count > 0) && addresses.Count < 6)
+                {
+                    if (v6.Count > 0) addresses.Add(v6.Dequeue());
+                    if (v4.Count > 0) addresses.Add(v4.Dequeue());
+                }
+            }
+            if (addresses.Count == 0) throw new SocketException((int)SocketError.HostNotFound);
+
+            using (CancellationTokenSource others = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                List<Task<TcpClient>> dials = new List<Task<TcpClient>>();
+                Exception error = null;
+                int next = 0;
+                try
+                {
+                    while (next < addresses.Count || dials.Count > 0)
+                    {
+                        if (next < addresses.Count) dials.Add(DialOneAsync(addresses[next++], port, others.Token));
+                        while (dials.Count > 0)
+                        {
+                            Task stagger = Task.Delay(next < addresses.Count ? 150 : Timeout.Infinite, others.Token);
+                            Task done = await Task.WhenAny(dials.Cast<Task>().Concat(new[] { stagger })).ConfigureAwait(false);
+                            token.ThrowIfCancellationRequested();
+                            if (done == stagger) break; // start the next address beside the ones still trying
+                            Task<TcpClient> dial = (Task<TcpClient>)done;
+                            dials.Remove(dial);
+                            if (dial.Status == TaskStatus.RanToCompletion) return dial.Result;
+                            error = dial.Exception != null ? dial.Exception.InnerException : new OperationCanceledException(token);
+                            if (next < addresses.Count) break;
+                        }
+                    }
+                }
+                finally
+                {
+                    others.Cancel();
+                    foreach (Task<TcpClient> late in dials)
+                    {
+                        Task ignored = late.ContinueWith(t => { if (t.Status == TaskStatus.RanToCompletion) t.Result.Close(); else { Exception seen = t.Exception; } }, TaskScheduler.Default);
+                    }
+                }
+                throw error ?? new SocketException((int)SocketError.HostUnreachable);
+            }
+        }
+
+        private static async Task<TcpClient> DialOneAsync(IPAddress address, int port, CancellationToken token)
+        {
+            TcpClient tcp = new TcpClient(address.AddressFamily);
             tcp.NoDelay = true;
             try
             {
                 using (token.Register(() => { try { tcp.Close(); } catch { } }))
                 {
-                    await tcp.ConnectAsync(c.Host, c.Port);
+                    await tcp.ConnectAsync(address, port).ConfigureAwait(false);
                 }
                 if (token.IsCancellationRequested || !tcp.Connected) throw new OperationCanceledException(token);
                 return tcp;
@@ -1914,67 +1687,96 @@ namespace TurboCore
         }
 
         /// <summary>
-        /// Connects to the Host by whatever the user typed (Host ID, IP, address, or a comma-separated list).
-        /// LAN and Tailscale routes are dialled first. The hourly public tunnel only joins after 2.5 s without a
-        /// direct connection: it used to win the race (its edge answers fast) and the session then died with
-        /// the tunnel's hourly cut.
+        /// Names under which a Host may have published its addresses: a Host ID, or the Host's own domain. Tailscale
+        /// and tunnel names are complete addresses by themselves.
         /// </summary>
-        public static async Task<KeyValuePair<TcpClient, EndpointCandidate>> RaceFastestConnectionAsync(string hostInput, int defaultPort, string pin, CancellationToken ct, bool reuseRecentLookup = false)
+        public static string DirectoryName(string token)
+        {
+            string t = (token ?? "").Trim().TrimStart('@');
+            if (LooksLikeHostId(t)) return t;
+            string domain = DomainUpdater.CleanDomain(t);
+            if (domain == null || domain.EndsWith(".ts.net") || domain.EndsWith(".trycloudflare.com") || IsPublicTunnelHost(domain)) return null;
+            return domain;
+        }
+
+        /// <summary>
+        /// Connects to the Host by whatever the user typed (Host ID, domain, IP, address, or a comma-separated list).
+        /// All direct ways start together: LAN, opened router port, IPv6, peer-to-peer and Tailscale. The best of
+        /// those that answer wins, not simply the first. Tunnels through other companies' servers only join after
+        /// 2.5 s without a direct connection.
+        /// </summary>
+        public static async Task<KeyValuePair<TurboLink, EndpointCandidate>> RaceFastestConnectionAsync(string hostInput, int defaultPort, string pin, CancellationToken ct,
+            bool reuseRecentLookup = false, RoutePreference preference = RoutePreference.Auto)
         {
             string rawInput = hostInput != null ? hostInput.Trim() : "";
             bool isAuto = string.IsNullOrEmpty(rawInput) || rawInput.Equals("AUTO", StringComparison.OrdinalIgnoreCase);
-            ConnectionRace race = new ConnectionRace(DialTcpAsync);
+            ConnectionRace race = new ConnectionRace((c, token) => DialAsync(c, preference, token), preference == RoutePreference.Relay ? 0 : 2500);
+            race.WaitForBetter = true;
+            race.Accepts = c => IsAllowed(c.Kind, preference) || (c.Dialer == null && c.Kind == RouteKind.Lan); // a bare name may lead anywhere
 
             // 1. Whatever the user typed.
             List<string> hostIds = isAuto ? new List<string>() : AddTypedCandidates(race, rawInput, defaultPort);
 
             // 2. LAN broadcast discovery. With Host IDs typed, only a LAN Host of that name is taken: any other
             //    TurboRemote PC on the LAN could otherwise answer first.
-            Task lanTask = DiscoverLanHostsAsync(300).ContinueWith(t =>
+            Task lanTask = DiscoverLanHostsAsync(400, lan =>
             {
-                if (t.Status != TaskStatus.RanToCompletion) return;
-                foreach (EndpointCandidate lan in t.Result)
-                {
-                    bool wanted = isAuto || hostIds.Any(id => lan.RouteLabel.IndexOf("(" + id + ")", StringComparison.OrdinalIgnoreCase) >= 0);
-                    if (wanted) race.AddDirect(lan);
-                }
-            }, TaskScheduler.Default);
+                bool wanted = isAuto || hostIds.Any(id => lan.RouteLabel.IndexOf("(" + id + ")", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (wanted) race.AddDirect(lan);
+            });
 
-            // 3. Cloud directory lookup for each Host ID: its LAN/Tailscale addresses race at once, its tunnel
-            //    address is held back.
+            // 3. Cloud directory lookup for each Host ID or domain: its addresses race at once, its tunnels are held
+            //    back, and its peer-to-peer address is dialled by "knocking" through the directory.
             List<Task> lookups = new List<Task> { lanTask };
-            foreach (string id in hostIds)
+            bool strongKey = AccessKeyStore.WhyTooWeakForInternet(pin) == null;
+            foreach (string name in hostIds)
             {
-                lookups.Add(ResolveHostTicketFromCloudAsync(id, pin, reuseRecentLookup).ContinueWith(t =>
+                string id = name;
+                Task<string> lookup = reuseRecentLookup ? ResolveHostTicketFromCloudAsync(id, pin, true) : LookUpPatientlyAsync(id, pin);
+                lookups.Add(lookup.ContinueWith(t =>
                 {
                     if (t.Status != TaskStatus.RanToCompletion || string.IsNullOrWhiteSpace(t.Result)) return;
                     foreach (EndpointCandidate cc in ParseCandidates(t.Result, defaultPort))
                     {
-                        if (IsPublicTunnelHost(cc.Host)) race.AddTunnel(cc);
+                        if (cc.Kind == RouteKind.Relay) race.AddTunnel(cc);
                         else race.AddDirect(cc);
                     }
                 }, TaskScheduler.Default));
+                if (!strongKey) continue; // such a Host publishes nothing and takes no knocks
+                Task<List<IPEndPoint>> peerEndPoints = lookup.ContinueWith(
+                    t => t.Status == TaskStatus.RanToCompletion ? ParsePeerEndPoints(t.Result) : null, TaskScheduler.Default);
+                race.AddDirect(new EndpointCandidate
+                {
+                    Host = PeerDialer.Scheme + id,
+                    Port = 0,
+                    Kind = RouteKind.Peer,
+                    RouteLabel = "Direct peer-to-peer",
+                    WindowMs = 14000,
+                    Dialer = async token =>
+                    {
+                        await Task.Delay(120, token).ConfigureAwait(false); // on the same LAN the race is over by now
+                        return await PeerDialer.ConnectAsync(id, pin, peerEndPoints, 7000, token).ConfigureAwait(false);
+                    }
+                });
             }
 
             Task lookupsDone = Task.WhenAll(lookups).ContinueWith(t =>
             {
-                if (race.CandidateCount == 0)
+                if (race.CandidateCount == 0 && isAuto)
                 {
                     race.AddDirect(new EndpointCandidate { Host = "127.0.0.1", Port = defaultPort, RouteLabel = "Localhost" });
                 }
                 race.NoMoreCandidates();
             }, TaskScheduler.Default);
 
-            KeyValuePair<TcpClient, EndpointCandidate> winner;
             try
             {
-                winner = await race.RunAsync(ct);
+                return await race.RunAsync(ct).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
                 throw new TimeoutException("Timed out connecting to " + rawInput + ":" + defaultPort + ". Make sure TurboRemote Host is running.");
             }
-            return new KeyValuePair<TcpClient, EndpointCandidate>(winner.Key, LabelByConnectedAddress(winner.Key, winner.Value));
         }
 
         /// <summary>
@@ -1990,58 +1792,55 @@ namespace TurboCore
             foreach (string token in tokens)
             {
                 string clean = token.Trim().TrimStart('@');
-                if (LooksLikeHostId(clean) && !hostIds.Contains(clean, StringComparer.OrdinalIgnoreCase)) hostIds.Add(clean);
+                string name = DirectoryName(clean);
+                if (name != null && !hostIds.Contains(name, StringComparer.OrdinalIgnoreCase)) hostIds.Add(name);
                 foreach (EndpointCandidate c in ParseCandidates(clean, defaultPort))
                 {
-                    if (tokens.Length > 1 && IsPublicTunnelHost(c.Host)) race.AddTunnel(c);
+                    if (tokens.Length > 1 && c.Kind == RouteKind.Relay) race.AddTunnel(c);
                     else race.AddDirect(c);
                 }
+                // A domain can also be a web tunnel to the Host (Cloudflare Tunnel, a reverse proxy).
+                if (name != null && name.IndexOf('.') > 0 && clean.IndexOf("://", StringComparison.Ordinal) < 0) race.AddTunnel(WebCandidate("wss://" + name));
             }
             return hostIds;
         }
 
-        /// <summary>
-        /// A name (Host ID, MagicDNS name) says nothing about the route, so label it by the address it actually
-        /// reached: the title used to say "Public Internet / WAN Tunnel" for every Tailscale connection by name.
-        /// </summary>
-        private static EndpointCandidate LabelByConnectedAddress(TcpClient tcp, EndpointCandidate c)
-        {
-            IPAddress literal;
-            if (c == null || IPAddress.TryParse(c.Host, out literal) || IsPublicTunnelHost(c.Host)) return c;
-            try
-            {
-                IPEndPoint remote = tcp.Client.RemoteEndPoint as IPEndPoint;
-                if (remote == null) return c;
-                return new EndpointCandidate { Host = c.Host, Port = c.Port, RouteLabel = ClassifyRoute(remote.Address.ToString()) };
-            }
-            catch
-            {
-                return c;
-            }
-        }
     }
 
     /// <summary>
-    /// Races connection attempts: direct candidates (LAN, Tailscale, what the user typed) start at once; public
-    /// tunnel candidates start only after <c>tunnelHoldBackMs</c> without a winner. Every attempt gets its own
-    /// window, so a held-back tunnel is not starved on slow links. Candidates may be added while it runs.
+    /// Races connection attempts: direct candidates (LAN, router port, peer-to-peer, Tailscale, what the user typed)
+    /// start at once; public tunnel candidates start only after <c>tunnelHoldBackMs</c> without a winner. Every
+    /// attempt gets its own window, so a held-back tunnel is not starved on slow links. Candidates may be added while
+    /// it runs. With <see cref="WaitForBetter"/>, a connection is kept for a moment while a better kind of route may
+    /// still answer: a VPN often answers before the LAN has been found, and the session would stay on it for hours.
     /// </summary>
     public sealed class ConnectionRace
     {
-        private readonly Func<EndpointCandidate, CancellationToken, Task<TcpClient>> _dial;
+        private const int BetterUntilMs = 450;       // since the start: LAN discovery has answered by then
+        private const int BetterThanRelayMs = 1500;  // more for a relay, while a direct way is being opened
+
+        private readonly Func<EndpointCandidate, CancellationToken, Task<TurboLink>> _dial;
         private readonly int _holdBackMs, _windowMs, _overallMs;
         private readonly object _lock = new object();
         private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly List<EndpointCandidate> _pendingDirect = new List<EndpointCandidate>();
         private readonly List<EndpointCandidate> _heldTunnels = new List<EndpointCandidate>();
-        private readonly TaskCompletionSource<KeyValuePair<TcpClient, EndpointCandidate>> _result =
-            new TaskCompletionSource<KeyValuePair<TcpClient, EndpointCandidate>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly List<EndpointCandidate> _dialling = new List<EndpointCandidate>();
+        private readonly TaskCompletionSource<KeyValuePair<TurboLink, EndpointCandidate>> _result =
+            new TaskCompletionSource<KeyValuePair<TurboLink, EndpointCandidate>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Stopwatch _clock = new Stopwatch();
         private CancellationTokenSource _raceCts;
         private bool _running, _holdBackOver, _noMore, _done;
-        private int _inFlight;
         private Exception _lastError;
+        private TurboLink _best;                  // connected, waiting whether something better answers
+        private EndpointCandidate _bestRoute;
+        private long _bestUntilMs;
 
-        public ConnectionRace(Func<EndpointCandidate, CancellationToken, Task<TcpClient>> dial,
+        public bool WaitForBetter;
+        /// <summary>Candidates this refuses are left out (the viewer's choice of route).</summary>
+        public Func<EndpointCandidate, bool> Accepts;
+
+        public ConnectionRace(Func<EndpointCandidate, CancellationToken, Task<TurboLink>> dial,
                               int tunnelHoldBackMs = 2500, int candidateWindowMs = 6000, int overallTimeoutMs = 15000)
         {
             _dial = dial;
@@ -2075,33 +1874,27 @@ namespace TurboCore
         /// <summary>From now on the race fails as soon as every attempt has failed, instead of at the overall timeout.</summary>
         public void NoMoreCandidates()
         {
-            Exception fail;
-            lock (_lock)
-            {
-                _noMore = true;
-                fail = CheckAllFailedLocked();
-            }
-            if (fail != null) _result.TrySetException(fail);
+            lock (_lock) _noMore = true;
+            Settle();
         }
 
-        public async Task<KeyValuePair<TcpClient, EndpointCandidate>> RunAsync(CancellationToken ct)
+        public async Task<KeyValuePair<TurboLink, EndpointCandidate>> RunAsync(CancellationToken ct)
         {
-            Exception fail;
+            CancellationToken raceToken;
             lock (_lock)
             {
                 _raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                raceToken = _raceCts.Token;
                 _running = true;
+                _clock.Start();
                 foreach (EndpointCandidate c in _pendingDirect) StartDial(c);
                 _pendingDirect.Clear();
-                fail = CheckAllFailedLocked();
             }
-            if (fail != null) _result.TrySetException(fail);
+            Settle();
 
-            CancellationToken raceToken = _raceCts.Token;
             Task holdBack = Task.Delay(_holdBackMs, raceToken).ContinueWith(t =>
             {
                 if (t.IsCanceled) return;
-                Exception f;
                 lock (_lock)
                 {
                     _holdBackOver = true;
@@ -2110,21 +1903,25 @@ namespace TurboCore
                         foreach (EndpointCandidate c in _heldTunnels) StartDial(c);
                     }
                     _heldTunnels.Clear();
-                    f = CheckAllFailedLocked();
                 }
-                if (f != null) _result.TrySetException(f);
+                Settle();
             }, TaskScheduler.Default);
 
             Task overall = Task.Delay(_overallMs, raceToken).ContinueWith(t =>
             {
                 if (t.IsCanceled) return;
-                bool timedOut;
+                TurboLink link;
+                EndpointCandidate route;
                 lock (_lock)
                 {
-                    timedOut = !_done;
+                    if (_done) return;
                     _done = true;
+                    link = _best;
+                    route = _bestRoute;
+                    _best = null;
                 }
-                if (timedOut) _result.TrySetException(new TimeoutException("No route to the Host answered within " + (_overallMs / 1000) + " s."));
+                if (link != null) Finish(link, route);
+                else _result.TrySetException(new TimeoutException("No route to the Host answered within " + (_overallMs / 1000) + " s."));
             }, TaskScheduler.Default);
 
             // Marked done inside the cancel itself: a route answering at that moment is then closed, not handed out.
@@ -2136,11 +1933,13 @@ namespace TurboCore
             {
                 try
                 {
-                    return await _result.Task;
+                    return await _result.Task.ConfigureAwait(false);
                 }
                 finally
                 {
-                    lock (_lock) { _done = true; }
+                    TurboLink spare;
+                    lock (_lock) { _done = true; spare = _best; _best = null; }
+                    if (spare != null) spare.Close();
                     _raceCts.Cancel(); // stops the timers and every attempt still running
                     // Unhooks the race from the caller's token: a reconnect loop runs one race per attempt on the
                     // same token, for as long as an outage lasts.
@@ -2151,63 +1950,106 @@ namespace TurboCore
 
         private bool IsNew(EndpointCandidate c)
         {
-            return c != null && !_done && _seen.Add(c.Host + ":" + c.Port);
+            if (c == null || _done || (Accepts != null && !Accepts(c))) return false;
+            return _seen.Add(c.Host + ":" + c.Port);
         }
 
         /// <summary>Caller holds the lock.</summary>
         private void StartDial(EndpointCandidate c)
         {
-            _inFlight++;
+            _dialling.Add(c);
             CancellationTokenSource dialCts = CancellationTokenSource.CreateLinkedTokenSource(_raceCts.Token);
-            dialCts.CancelAfter(_windowMs);
+            int window = c.WindowMs > 0 ? c.WindowMs : _windowMs;
+            dialCts.CancelAfter(window);
             Task.Run(async () =>
             {
-                TcpClient client = null;
+                TurboLink link = null;
                 Exception error = null;
                 try
                 {
-                    client = await _dial(c, dialCts.Token);
+                    link = await _dial(c, dialCts.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     error = ex;
                 }
 
-                bool won = false;
-                Exception fail = null;
+                TurboLink unwanted = null;
                 lock (_lock)
                 {
-                    _inFlight--;
-                    if (client != null && !_done)
+                    _dialling.Remove(c);
+                    if (link != null)
                     {
-                        _done = true;
-                        won = true;
+                        if (_done || (_best != null && _bestRoute.Kind <= c.Kind)) unwanted = link;
+                        else
+                        {
+                            unwanted = _best;
+                            _best = link;
+                            _bestRoute = c;
+                            long now = _clock.ElapsedMilliseconds;
+                            _bestUntilMs = !WaitForBetter || c.Kind == RouteKind.Lan ? now
+                                         : c.Kind == RouteKind.Relay ? now + BetterThanRelayMs : Math.Max(now, BetterUntilMs);
+                        }
                     }
-                    else if (client == null)
+                    else
                     {
                         bool windowExpired = dialCts.IsCancellationRequested && !_done;
-                        _lastError = windowExpired
-                            ? new TimeoutException(c.Host + ":" + c.Port + " did not answer within " + (_windowMs / 1000) + " s.")
+                        Exception failure = windowExpired
+                            ? new TimeoutException(c.Host + ":" + c.Port + " did not answer within " + (window / 1000) + " s.")
                             : error;
-                        fail = CheckAllFailedLocked();
+                        // A failed peer-to-peer attempt says less than what an address the user typed had to say.
+                        if (_lastError == null || c.Kind != RouteKind.Peer) _lastError = failure;
                     }
                 }
-
-                // TrySetResult fails when the race was cancelled meanwhile; nobody else would close this connection.
-                if (won && !_result.TrySetResult(new KeyValuePair<TcpClient, EndpointCandidate>(client, c))) won = false;
-                if (!won && client != null) { try { client.Close(); } catch { } }
-                if (fail != null) _result.TrySetException(fail);
+                if (unwanted != null) unwanted.Close();
+                Settle();
                 dialCts.Dispose();
             });
         }
 
-        /// <summary>Caller holds the lock. Returns the error to fail with once nothing is left to try.</summary>
-        private Exception CheckAllFailedLocked()
+        /// <summary>Ends the race when its outcome is clear: a winner nothing can still beat, or nothing left to try.</summary>
+        private void Settle()
         {
-            if (_done || !_running || !_noMore || _inFlight > 0 || _pendingDirect.Count > 0) return null;
-            if (_heldTunnels.Count > 0 && !_holdBackOver) return null; // they still get their turn
-            _done = true;
-            return _lastError ?? new SocketException((int)SocketError.HostNotFound);
+            TurboLink winner = null;
+            EndpointCandidate route = null;
+            Exception fail = null;
+            long again = -1;
+            lock (_lock)
+            {
+                if (_done || !_running) return;
+                if (_best != null)
+                {
+                    long now = _clock.ElapsedMilliseconds;
+                    bool betterPossible = (!_noMore && _bestRoute.Kind != RouteKind.Relay) || _dialling.Any(d => d.Kind < _bestRoute.Kind);
+                    if (now < _bestUntilMs && betterPossible) again = _bestUntilMs - now;
+                    else
+                    {
+                        _done = true;
+                        winner = _best;
+                        route = _bestRoute;
+                        _best = null;
+                    }
+                }
+                else
+                {
+                    if (!_noMore || _dialling.Count > 0 || _pendingDirect.Count > 0) return;
+                    if (_heldTunnels.Count > 0 && !_holdBackOver) return; // they still get their turn
+                    _done = true;
+                    fail = _lastError ?? new SocketException((int)SocketError.HostNotFound);
+                }
+            }
+            if (winner != null) Finish(winner, route);
+            else if (fail != null) _result.TrySetException(fail);
+            else if (again >= 0)
+            {
+                Task later = Task.Delay((int)again + 1).ContinueWith(t => Settle(), TaskScheduler.Default);
+            }
+        }
+
+        /// <summary>TrySetResult fails when the race was cancelled meanwhile; nobody else would close this connection.</summary>
+        private void Finish(TurboLink link, EndpointCandidate route)
+        {
+            if (!_result.TrySetResult(new KeyValuePair<TurboLink, EndpointCandidate>(link, route))) link.Close();
         }
     }
 
@@ -2264,21 +2106,23 @@ namespace TurboCore
             return ips;
         }
 
-        public static bool EnsureFirewallRule(string ruleName, int port)
+        /// <summary>
+        /// Lets connections to <paramref name="port"/> in. Replaces the rule of an earlier start: each start used to
+        /// add one more, and the one for UDP was made for TCP.
+        /// </summary>
+        public static bool EnsureFirewallRule(string ruleName, int port, string protocol)
+        {
+            RunNetsh("advfirewall firewall delete rule name=\"" + ruleName + "\"");
+            return RunNetsh(string.Format("advfirewall firewall add rule name=\"{0}\" dir=in action=allow protocol={1} localport={2}", ruleName, protocol, port));
+        }
+
+        private static bool RunNetsh(string arguments)
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo
+                using (Process proc = Process.Start(new ProcessStartInfo { FileName = "netsh", Arguments = arguments, UseShellExecute = false, CreateNoWindow = true }))
                 {
-                    FileName = "netsh",
-                    Arguments = string.Format("advfirewall firewall add rule name=\"{0}\" dir=in action=allow protocol=TCP localport={1}", ruleName, port),
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                using (Process proc = Process.Start(psi))
-                {
-                    proc.WaitForExit(3000);
-                    return proc.ExitCode == 0;
+                    return proc.WaitForExit(5000) && proc.ExitCode == 0;
                 }
             }
             catch
@@ -2286,7 +2130,6 @@ namespace TurboCore
                 return false;
             }
         }
-
     }
 
     /// <summary>

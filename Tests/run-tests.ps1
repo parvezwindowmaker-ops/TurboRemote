@@ -1,5 +1,6 @@
 # Builds TurboRemote.exe, then compiles and runs every Tests\*Tests.cs console test against it.
 # Usage:  powershell -ExecutionPolicy Bypass -File .\Tests\run-tests.ps1 [-Only <TestName>]
+# -Only takes a wildcard: -Only Udp*
 # The tests never send keyboard or mouse input; they talk to the app through fake counterparts and UI Automation.
 param([string]$Only)
 
@@ -26,14 +27,17 @@ if (Test-Path $helpers) {
     }
 }
 
+# Shared by all tests: everything in this folder that is not a test program itself.
+$shared = Get-ChildItem (Join-Path $PSScriptRoot '*.cs') | Where-Object { $_.BaseName -notlike '*Tests' } | ForEach-Object { $_.FullName }
+
 $tests = Get-ChildItem (Join-Path $PSScriptRoot '*Tests.cs')
-if ($Only) { $tests = $tests | Where-Object { $_.BaseName -eq $Only } }
+if ($Only) { $tests = $tests | Where-Object { $_.BaseName -like $Only } }
 if (-not $tests) { Write-Host "NO TESTS MATCH '$Only'"; exit 1 }
 
 $failed = 0
 foreach ($t in $tests) {
     $testExe = Join-Path $bin ($t.BaseName + '.exe')
-    & $csc -nologo -target:exe -platform:anycpu "-out:$testExe" @refs $t.FullName (Join-Path $PSScriptRoot 'TestKit.cs')
+    & $csc -nologo -target:exe -platform:anycpu "-out:$testExe" @refs $t.FullName @shared
     if ($LASTEXITCODE -ne 0) { Write-Host "COMPILE FAILED: $($t.BaseName)"; $failed++; continue }
     Write-Host "=== $($t.BaseName) ==="
     Push-Location $bin

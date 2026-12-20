@@ -33,6 +33,9 @@ public static class TestKit
     /// <summary>A local stand-in for ntfy.sh (TURBOREMOTE_DIRECTORY_URL) for this program and every app it starts.</summary>
     public static FakeDirectory CloudDirectory;
 
+    /// <summary>Local stand-ins for the public STUN servers (TURBOREMOTE_STUN).</summary>
+    public static FakeStun Stun, SecondStun;
+
     /// <summary>Call first in Main. Sets up the sandbox; the apps the test starts inherit it.</summary>
     public static void Init(string[] args)
     {
@@ -54,6 +57,11 @@ public static class TestKit
         Environment.SetEnvironmentVariable("TURBOREMOTE_DATA_DIR", SandboxDir);
         Environment.SetEnvironmentVariable("TURBOREMOTE_OPENSSH_DIR", FakeOpenSshDir);
         Environment.SetEnvironmentVariable("TURBOREMOTE_DIRECTORY_URL", CloudDirectory.BaseUrl);
+        Stun = new FakeStun();
+        SecondStun = new FakeStun();
+        Environment.SetEnvironmentVariable("TURBOREMOTE_STUN", Stun.Name + "," + SecondStun.Name);
+        // No test may start a real Cloudflare tunnel either.
+        Environment.SetEnvironmentVariable("TURBOREMOTE_CLOUDFLARED", Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "FakeCloudflared.exe"));
     }
 
     /// <summary>Sandboxes left behind by a test that was killed, once they are a day old.</summary>
@@ -81,6 +89,8 @@ public static class TestKit
     {
         Console.WriteLine(_fails == 0 ? "ALL CHECKS PASSED" : _fails + " CHECK(S) FAILED");
         if (CloudDirectory != null) CloudDirectory.Dispose();
+        if (Stun != null) Stun.Dispose();
+        if (SecondStun != null) SecondStun.Dispose();
         // Apps killed a moment ago may still hold their files open.
         for (int i = 0; i < 10 && SandboxDir != null && Directory.Exists(SandboxDir); i++)
         {
@@ -135,8 +145,21 @@ public static class TestKit
 public sealed class FakeDirectory : IDisposable
 {
     private readonly TcpListener _listener;
-    private readonly Dictionary<string, List<string>> _topics = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-    private int _posts, _polls;
+    private sealed class Message { public string Text; public DateTime AtUtc; public int Number; }
+    private readonly Dictionary<string, List<Message>> _topics = new Dictionary<string, List<Message>>(StringComparer.OrdinalIgnoreCase);
+    private int _posts, _polls, _numbers, _streams;
+
+    /// <summary>Live "/raw" subscriptions open right now (Hosts listening for viewers).</summary>
+    public int Streams { get { return Volatile.Read(ref _streams); } }
+    /// <summary>Refuses every request with this status, like ntfy.sh's daily limit (429) or an outage (503).</summary>
+    public volatile int RefuseWith;
+    /// <summary>Takes requests and never answers, like a network that dropped in the middle of one.</summary>
+    public volatile bool Hang;
+    /// <summary>Ends all live subscriptions once, as a proxy or a restart of the service would.</summary>
+    public void DropStreams() { Interlocked.Increment(ref _dropped); lock (_topics) Monitor.PulseAll(_topics); }
+    private int _dropped;
+    /// <summary>Everything published so far, as sealed notes.</summary>
+    public List<string> AllMessages() { lock (_topics) { List<string> all = new List<string>(); foreach (List<Message> l in _topics.Values) foreach (Message m in l) all.Add(m.Text); return all; } }
 
     public string BaseUrl { get; private set; }
     public int Posts { get { return Volatile.Read(ref _posts); } }
@@ -199,21 +222,31 @@ public sealed class FakeDirectory : IDisposable
                     read += n;
                 }
 
+                while (Hang) Thread.Sleep(50);
+                if (RefuseWith != 0)
+                {
+                    byte[] no = Encoding.ASCII.GetBytes("HTTP/1.1 " + RefuseWith + " Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    s.Write(no, 0, no.Length);
+                    return;
+                }
                 string topic = request[1].Split('?')[0];
+                string query = request[1].Contains("?") ? request[1].Substring(request[1].IndexOf('?') + 1) : "";
                 if (topic.EndsWith("/raw")) topic = topic.Substring(0, topic.Length - 4);
+                if (request[0] == "GET" && !query.Contains("poll=1")) { Stream(s, topic.Trim('/').Split(','), query); return; }
                 string answer = "";
                 lock (_topics)
                 {
-                    List<string> messages;
-                    if (!_topics.TryGetValue(topic, out messages)) _topics[topic] = messages = new List<string>();
+                    List<Message> messages;
+                    if (!_topics.TryGetValue(topic, out messages)) _topics[topic] = messages = new List<Message>();
                     if (request[0] == "POST" || request[0] == "PUT")
                     {
-                        messages.Add(Encoding.UTF8.GetString(body));
+                        messages.Add(new Message { Text = Encoding.UTF8.GetString(body), AtUtc = DateTime.UtcNow, Number = ++_numbers });
                         Interlocked.Increment(ref _posts);
+                        Monitor.PulseAll(_topics);
                     }
                     else
                     {
-                        answer = string.Join("\n", messages);
+                        foreach (Message m in messages) answer += (answer.Length > 0 ? "\n" : "") + m.Text;
                         Interlocked.Increment(ref _polls);
                     }
                 }
@@ -224,6 +257,40 @@ public sealed class FakeDirectory : IDisposable
             }
         }
         catch { }
+    }
+
+    /// <summary>A live subscription to several topics: what came in the last "since" seconds, then each new note.</summary>
+    private void Stream(NetworkStream s, string[] topics, string query)
+    {
+        int sinceSeconds = 0;
+        foreach (string part in query.Split('&')) if (part.StartsWith("since=")) int.TryParse(part.Substring(6).TrimEnd('s'), out sinceSeconds);
+        byte[] header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n\n");
+        s.Write(header, 0, header.Length);
+        DateTime from = DateTime.UtcNow.AddSeconds(-sinceSeconds);
+        int last = 0, dropped = Volatile.Read(ref _dropped);
+        Interlocked.Increment(ref _streams);
+        try
+        {
+            while (Volatile.Read(ref _dropped) == dropped)
+            {
+                List<Message> fresh = new List<Message>();
+                lock (_topics)
+                {
+                    foreach (string t in topics)
+                    {
+                        List<Message> messages;
+                        if (_topics.TryGetValue("/" + t, out messages)) foreach (Message m in messages) if (m.Number > last && m.AtUtc >= from) fresh.Add(m);
+                    }
+                    if (fresh.Count == 0) Monitor.Wait(_topics, 2000);
+                }
+                fresh.Sort((a, b) => a.Number.CompareTo(b.Number));
+                string text = "\n"; // keep-alive
+                foreach (Message m in fresh) { text += m.Text + "\n"; last = Math.Max(last, m.Number); }
+                byte[] bytes = Encoding.UTF8.GetBytes(text);
+                s.Write(bytes, 0, bytes.Length);
+            }
+        }
+        finally { Interlocked.Decrement(ref _streams); }
     }
 
     private static string ReadHead(NetworkStream s)
@@ -247,6 +314,50 @@ public sealed class FakeDirectory : IDisposable
     }
 }
 
+/// <summary>A STUN server on 127.0.0.1 that tells each caller its address, or whatever the test wants it to say.</summary>
+public sealed class FakeStun : IDisposable
+{
+    private readonly UdpClient _udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+    /// <summary>What to answer for a caller; null means no answer. Default: the truth.</summary>
+    public volatile Func<IPEndPoint, IPEndPoint> Answer = from => from;
+    private int _asked;
+    public int Asked { get { return Volatile.Read(ref _asked); } }
+    public string Name { get { return "127.0.0.1:" + ((IPEndPoint)_udp.Client.LocalEndPoint).Port; } }
+
+    public FakeStun()
+    {
+        _udp.Client.IOControl(unchecked((int)0x9800000C), new byte[] { 0, 0, 0, 0 }, null);
+        new Thread(Loop) { IsBackground = true }.Start();
+    }
+
+    private void Loop()
+    {
+        while (true)
+        {
+            try
+            {
+                IPEndPoint from = null;
+                byte[] q = _udp.Receive(ref from);
+                if (q.Length < 20 || q[1] != 1) continue;
+                Interlocked.Increment(ref _asked);
+                IPEndPoint say = Answer(from);
+                if (say == null) continue;
+                byte[] a = new byte[32], ip = say.Address.GetAddressBytes();
+                a[0] = 1; a[1] = 1; a[3] = 12;
+                Buffer.BlockCopy(q, 4, a, 4, 16);
+                a[21] = 0x20; a[23] = 8; a[25] = 1;
+                a[26] = (byte)((say.Port >> 8) ^ 0x21); a[27] = (byte)(say.Port ^ 0x12);
+                for (int i = 0; i < 4; i++) a[28 + i] = (byte)(ip[i] ^ a[4 + i]);
+                _udp.Send(a, a.Length, from);
+            }
+            catch (ObjectDisposedException) { return; }
+            catch (SocketException) { if (_udp.Client == null) return; }
+        }
+    }
+
+    public void Dispose() { _udp.Close(); }
+}
+
 /// <summary>A stand-in Host: signs viewers in like the real one, answers pings, and can be made to misbehave.</summary>
 public sealed class FakeHost : IDisposable
 {
@@ -256,11 +367,11 @@ public sealed class FakeHost : IDisposable
     private readonly object _lock = new object();
     private TcpListener _listener;
     private volatile bool _listening;
-    private TcpClient _current;
-    private NetworkStream _currentStream;
+    private TurboLink _current;
+    private Stream _currentStream;
     private SecurityContext _currentSec;
     private SemaphoreSlim _currentWriteLock;
-    private readonly List<TcpClient> _all = new List<TcpClient>();
+    private readonly List<TurboLink> _all = new List<TurboLink>();
     private int _accepted, _attempts, _connections, _open;
 
     /// <summary>New connections are accepted but get nothing, not even the sign-in challenge.</summary>
@@ -326,7 +437,7 @@ public sealed class FakeHost : IDisposable
             TcpClient c;
             try { c = await l.AcceptTcpClientAsync(); }
             catch { return; }
-            TcpClient client = c;
+            TurboLink client = TurboLink.FromTcp(c);
             Task serve = Task.Run(() => ServeAsync(client));
         }
     }
@@ -337,7 +448,7 @@ public sealed class FakeHost : IDisposable
     /// </summary>
     public void SendSlowPacket(int payloadBytes, int durationMs)
     {
-        NetworkStream s;
+        Stream s;
         SecurityContext sec;
         SemaphoreSlim wl;
         lock (_lock) { s = _currentStream; sec = _currentSec; wl = _currentWriteLock; }
@@ -365,19 +476,37 @@ public sealed class FakeHost : IDisposable
         }
     }
 
-    private async Task ServeAsync(TcpClient c)
+    /// <summary>Serves a connection that came in some other way (peer-to-peer, web socket).</summary>
+    public void Serve(TurboLink link) { Task serve = Task.Run(() => ServeAsync(link)); }
+
+    private int _acknowledged;
+    /// <summary>Pictures the viewer said it has drawn.</summary>
+    public int Acknowledged { get { return Volatile.Read(ref _acknowledged); } }
+    private volatile byte[] _settings;
+    /// <summary>The viewer's last settings packet.</summary>
+    public byte[] Settings { get { return _settings; } }
+
+    /// <summary>Sends a packet to the current viewer.</summary>
+    public void Send(PacketType type, byte[] payload)
+    {
+        Stream s; SecurityContext sec; SemaphoreSlim wl;
+        lock (_lock) { s = _currentStream; sec = _currentSec; wl = _currentWriteLock; }
+        TurboProtocol.SendPacketAsync(s, wl, type, payload, CancellationToken.None, sec).Wait();
+    }
+
+    private async Task ServeAsync(TurboLink c)
     {
         Interlocked.Increment(ref _connections);
         Interlocked.Increment(ref _open);
         lock (_lock) { _all.Add(c); }
         try
         {
-            NetworkStream s = c.GetStream();
+            Stream s = c.Stream;
             if (SilentAfterAccept)
             {
                 // Hold the connection without a word until the other side gives up and closes it.
                 byte[] one = new byte[1];
-                while (await s.ReadAsync(one, 0, 1) > 0) { }
+                while (await s.ReadAsync(one, 0, 1, CancellationToken.None) > 0) { }
                 return;
             }
             SemaphoreSlim wl = new SemaphoreSlim(1, 1);
@@ -415,6 +544,8 @@ public sealed class FakeHost : IDisposable
             {
                 KeyValuePair<PacketType, byte[]>? p = await TurboProtocol.ReadPacketAsync(s, CancellationToken.None, sec);
                 if (p == null) break;
+                if (p.Value.Key == PacketType.FrameAck) Interlocked.Exchange(ref _acknowledged, (int)BitConverter.ToUInt32(p.Value.Value, 0));
+                if (p.Value.Key == PacketType.ConfigUpdate) _settings = p.Value.Value;
                 if (p.Value.Key == PacketType.Ping && Responding)
                 {
                     await TurboProtocol.SendPacketAsync(s, wl, PacketType.Pong, p.Value.Value, CancellationToken.None, sec);
@@ -435,7 +566,7 @@ public sealed class FakeHost : IDisposable
         CloseSession();
         lock (_lock)
         {
-            foreach (TcpClient c in _all) { try { c.Close(); } catch { } }
+            foreach (TurboLink c in _all) { try { c.Close(); } catch { } }
             _all.Clear();
         }
     }
@@ -444,9 +575,18 @@ public sealed class FakeHost : IDisposable
 /// <summary>A stand-in viewer: signs in to a Host, pings on request, and can fall silent.</summary>
 public sealed class FakeViewer : IDisposable
 {
-    private TcpClient _tcp;
-    private NetworkStream _stream;
+    private TurboLink _tcp;
+    private Stream _stream;
     private SecurityContext _sec;
+    private int _pictures;
+    private long _pictureBytes;
+    /// <summary>Screen pictures received so far, and their bytes.</summary>
+    public int Pictures { get { return Volatile.Read(ref _pictures); } }
+    public long PictureBytes { get { return Interlocked.Read(ref _pictureBytes); } }
+    /// <summary>Gets every picture packet.</summary>
+    public Action<byte[]> OnPicture;
+    /// <summary>Answer pictures like builds from v2026.12.20 on; set by <see cref="SendSettings"/>.</summary>
+    private volatile bool _acknowledge;
     private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
     private readonly ManualResetEventSlim _closed = new ManualResetEventSlim(false);
     private volatile bool _silent;
@@ -456,10 +596,16 @@ public sealed class FakeViewer : IDisposable
 
     public static FakeViewer Connect(string host, int port, string pin)
     {
+        TcpClient tcp = new TcpClient(AddressFamily.InterNetwork);
+        tcp.Connect(host, port);
+        return Connect(TurboLink.FromTcp(tcp), pin);
+    }
+
+    public static FakeViewer Connect(TurboLink link, string pin)
+    {
         FakeViewer v = new FakeViewer();
-        v._tcp = new TcpClient();
-        v._tcp.Connect(host, port);
-        v._stream = v._tcp.GetStream();
+        v._tcp = link;
+        v._stream = link.Stream;
         byte[] chal = TurboProtocol.ReadPacketAsync(v._stream, CancellationToken.None).Result.Value.Value;
         byte[] salt = new byte[16], ch = new byte[16];
         Buffer.BlockCopy(chal, 0, salt, 0, 16);
@@ -479,7 +625,18 @@ public sealed class FakeViewer : IDisposable
     {
         try
         {
-            while (await TurboProtocol.ReadPacketAsync(_stream, CancellationToken.None, _sec) != null) { }
+            while (true)
+            {
+                KeyValuePair<PacketType, byte[]>? p = await TurboProtocol.ReadPacketAsync(_stream, CancellationToken.None, _sec);
+                if (p == null) break;
+                if (p.Value.Key == PacketType.Ping && _acknowledge) Send(PacketType.Pong, p.Value.Value);
+                if (p.Value.Key != PacketType.ScreenFrame) continue;
+                Interlocked.Add(ref _pictureBytes, p.Value.Value.Length);
+                Action<byte[]> take = OnPicture;
+                if (take != null) take(p.Value.Value);
+                uint n = (uint)Interlocked.Increment(ref _pictures);
+                if (_acknowledge && !_silent) Send(PacketType.FrameAck, BitConverter.GetBytes(n));
+            }
         }
         catch { }
         _closed.Set();
@@ -489,6 +646,18 @@ public sealed class FakeViewer : IDisposable
     {
         if (_silent) return;
         TurboProtocol.SendPacketAsync(_stream, _writeLock, PacketType.Ping, BitConverter.GetBytes(Stopwatch.GetTimestamp()), CancellationToken.None, _sec).Wait();
+    }
+
+    public void Send(PacketType type, byte[] payload)
+    {
+        if (!_silent) TurboProtocol.SendPacketAsync(_stream, _writeLock, type, payload, CancellationToken.None, _sec).Wait();
+    }
+
+    /// <summary>The settings a viewer sends right after signing in. Old builds: <paramref name="acknowledges"/> false.</summary>
+    public void SendSettings(byte profile, bool acknowledges)
+    {
+        _acknowledge = acknowledges;
+        Send(PacketType.ConfigUpdate, new byte[] { profile, 0, 0, (byte)(acknowledges ? 1 : 0), 0 });
     }
 
     /// <summary>From now on nothing more is sent to the Host.</summary>

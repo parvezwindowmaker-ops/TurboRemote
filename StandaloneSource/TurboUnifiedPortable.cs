@@ -174,19 +174,17 @@ namespace TurboUnified
                 // 1. Verify Physical Screen Resolution & Delta Screen Encoder
                 StreamConfig cfg = new StreamConfig();
                 cfg.ApplyPreset(BandwidthProfile.Balanced_4G);
-                using (DeltaScreenEncoder enc = new DeltaScreenEncoder())
+                using (FrameEncoder enc = new FrameEncoder())
+                using (RemoteScreen screen = new RemoteScreen())
                 {
-                    int tiles, nw, nh;
-                    byte[] frame1 = enc.CaptureAndEncodeDelta(cfg, out tiles, out nw, out nh);
-                    if (nw <= 0 || nh <= 0 || tiles <= 0 || frame1.Length == 0)
-                        throw new Exception("DeltaScreenEncoder keyframe failed.");
-
-                    Bitmap decodedBmp = null;
-                    int dnw, dnh, dsw, dsh, dtiles;
-                    DeltaScreenEncoder.ApplyDeltaFrame(frame1, ref decodedBmp, out dnw, out dnh, out dsw, out dsh, out dtiles);
-                    if (decodedBmp == null || dnw != nw || dnh != nh || dtiles != tiles)
-                        throw new Exception("DeltaScreenEncoder decode mismatch.");
-                    decodedBmp.Dispose();
+                    byte[] frame1 = enc.Next(cfg, 0, null);
+                    int nw = enc.NativeWidth, nh = enc.NativeHeight, tiles = enc.TilesSent;
+                    if (nw <= 0 || nh <= 0 || tiles <= 0 || frame1 == null || frame1.Length == 0)
+                        throw new Exception("First picture of the screen failed.");
+                    Rectangle changed = screen.Apply(frame1);
+                    if (screen.NativeWidth != nw || screen.NativeHeight != nh || changed.Width != screen.Width || changed.Height != screen.Height)
+                        throw new Exception("Decoded picture does not match.");
+                    string captureWay = enc.UsesGraphicsCard ? "GraphicsCard" : "GDI";
 
                     // 2. Verify AES-256 + HMAC-SHA256 Zero-Knowledge SecurityContext & Anti-Replay
                     byte[] salt = new byte[16];
@@ -244,7 +242,7 @@ namespace TurboUnified
                     catch (System.Security.Cryptography.CryptographicException) { wrongSecretRejected = true; }
                     if (!wrongSecretRejected) throw new Exception("Cloud ticket opened with the wrong key.");
 
-                    Console.WriteLine(string.Format("SELF_TEST_PASSED|Resolution={0}x{1}|KeyFrameTiles={2}|CompressedBytes={3}|Encryption=AES-256-HMAC-SHA256|ReconnectLifecycle=OK|InternetHardening=OK", nw, nh, tiles, frame1.Length));
+                    Console.WriteLine(string.Format("SELF_TEST_PASSED|Resolution={0}x{1}|KeyFrameTiles={2}|CompressedBytes={3}|Encryption=AES-256-HMAC-SHA256|ReconnectLifecycle=OK|InternetHardening=OK|Capture={4}", nw, nh, tiles, frame1.Length, captureWay));
                     Environment.Exit(0);
                 }
             }
